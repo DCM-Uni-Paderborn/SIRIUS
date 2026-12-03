@@ -124,7 +124,7 @@ double
 energy_veff(Density const& density, Potential const& potential)
 {
     double result = sirius::inner(density.rho(), potential.effective_potential()) -
-                    potential.external_xc_background_contraction();
+                    potential.external_xc_background_contraction() + potential.energy_external_augmentation(density);
     if (density.ctx().cb().external_xc_) {
         // The Hartree potential has zero cell average; the remaining background is the local PP term.
         result -= density.ctx().cfg().parameters().extra_charge() * potential.local_potential().f_0().real();
@@ -147,6 +147,9 @@ ks_energy(Simulation_context const& ctx, std::map<std::string, double> const& en
     switch (ctx.electronic_structure_method()) {
         case electronic_structure_method_t::full_potential_lapwlo: {
             tot_en = energies.at("ekin") + energies.at("exc") + 0.5 * energies.at("vha") + energies.at("enuc");
+            if (ctx.cfg().parameters().dftd4_correction()) {
+                tot_en += energies.at("dftd4_energy");
+            }
             break;
         }
 
