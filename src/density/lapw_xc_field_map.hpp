@@ -30,6 +30,7 @@ class LAPW_xc_field_map
     {
         std::vector<Spheric_function_interpolator> rho, tau;
         std::vector<r3::vector<double>> displacements;
+        std::vector<r3::vector<double>> images;
         std::vector<int> targets;
 
         source_t(Density const& density__, int ia__)
@@ -116,6 +117,7 @@ class LAPW_xc_field_map
                                 }
                                 owner[p] = ia;
                                 source.displacements.push_back(d);
+                                source.images.push_back(shift + r3::vector<double>(x, y, z));
                                 source.targets.push_back(p);
                             }
                         }
@@ -165,6 +167,56 @@ class LAPW_xc_field_map
                 }
             }
         });
+        return result;
+    }
+
+    /// Explicit sampling derivative at fixed radial fields and Fourier coefficients.
+    /// Cartesian point derivatives are local. Atom and cell derivatives are summed over point owners.
+    xc_geometry_adjoint_t
+    geometry_adjoint(std::vector<Smooth_periodic_function<double>> const& rho__,
+                     std::vector<Smooth_periodic_function<double>> const& tau__, xc_point_fields_t const& d__) const
+    {
+        int ns = ctx_.num_spins();
+        xc_geometry_adjoint_t result(num_points_, ctx_.unit_cell().num_atoms());
+        ctx_.comm().collective_call([&] {
+            if (rho__.size() != static_cast<size_t>(ns) || tau__.size() != rho__.size() ||
+                d__.rho.size(0) != static_cast<size_t>(num_points_) || d__.rho.size(1) != rho__.size() ||
+                d__.tau.size(0) != d__.rho.size(0) || d__.tau.size(1) != rho__.size() ||
+                d__.gradient.size(0) != d__.rho.size(0) || d__.gradient.size(1) != 3 ||
+                d__.gradient.size(2) != rho__.size()) {
+                RTE_THROW("incompatible FP-LAPW geometry fields");
+            }
+            for (int ia = 0; ia < ctx_.unit_cell().num_atoms(); ++ia) {
+                auto const& src = sources_[ia];
+                for (int s = 0; s < ns; ++s) {
+                    auto [dr, dt] = point_derivatives(d__, src.targets, s);
+                    for (size_t j = 0; j < src.targets.size(); ++j) {
+                        auto const& r = src.displacements[j];
+                        auto v        = src.rho[s].position_adjoint(r, dr[j]) + src.tau[s].position_adjoint(r, dt[j]);
+                        for (int x = 0; x < 3; ++x) {
+                            result.points[src.targets[j]][x] += v[x];
+                            result.atoms(x, ia) -= v[x];
+                            for (int y = 0; y < 3; ++y) {
+                                result.lattice(x, y) -= v[x] * src.images[j][y];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        ctx_.comm().allreduce(result.atoms.at(memory_t::host), result.atoms.size());
+        ctx_.comm().allreduce(&result.lattice(0, 0), 9);
+        for (int s = 0; s < ns; ++s) {
+            auto [dr, dt] = point_derivatives(d__, interstitial_targets_, s);
+            auto r        = interstitial_->geometry_adjoint(rho__[s], dr);
+            auto t        = interstitial_->geometry_adjoint(tau__[s], dt);
+            result.lattice += r.lattice + t.lattice;
+            for (size_t j = 0; j < interstitial_targets_.size(); ++j) {
+                for (int x = 0; x < 3; ++x) {
+                    result.points[interstitial_targets_[j]][x] += r.points[j][x] + t.points[j][x];
+                }
+            }
+        }
         return result;
     }
 

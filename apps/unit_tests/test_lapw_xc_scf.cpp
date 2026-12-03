@@ -4,10 +4,85 @@
  */
 
 #include <sirius.hpp>
+#include "density/lapw_xc_field_map.hpp"
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/diagonalize.hpp"
 
 using namespace sirius;
+
+int
+check_sampling_derivative(Density const& density, std::array<double, 3> centre)
+{
+    auto& ctx = density.ctx();
+    int ns    = ctx.num_spins();
+    std::vector<r3::vector<double>> p;
+    if (ctx.comm().rank() == 0) {
+        p = {{centre[0] + 6.35, centre[1] + 0.15, centre[2] + 0.25},
+             {centre[0] + 2.2, centre[1] + 0.2, centre[2] + 0.3}};
+    }
+    std::vector<Smooth_periodic_function<double>> rho, tau;
+    xc_point_fields_t d(p.size(), ns);
+    for (int s = 0; s < ns; ++s) {
+        rho.emplace_back(ctx.spfft<double>(), ctx.gvec_fft_sptr());
+        tau.emplace_back(ctx.spfft<double>(), ctx.gvec_fft_sptr());
+        for (int ig = 0; ig < ctx.gvec().count(); ++ig) {
+            double sign     = 1 - 2 * s;
+            auto spin_field = [&](auto const& f) {
+                auto v = f.component(0).rg().f_pw_local(ig);
+                return ns == 1 ? v : 0.5 * (v + sign * f.component(1).rg().f_pw_local(ig));
+            };
+            rho.back().f_pw_local(ig) = spin_field(density);
+            tau.back().f_pw_local(ig) = spin_field(density.kinetic_density());
+        }
+        for (int j = 0; j < static_cast<int>(p.size()); ++j) {
+            d.rho(j, s) = 0.4 + s;
+            d.tau(j, s) = 0.07;
+            for (int x = 0; x < 3; ++x) {
+                d.gradient(j, x, s) = 0.02 * (x + 1);
+            }
+        }
+    }
+    auto a = LAPW_xc_field_map(density, p).geometry_adjoint(rho, tau, d);
+    auto f = [&](double h, int target) {
+        auto q = p;
+        if (!q.empty()) {
+            q[target][0] += h;
+        }
+        auto v = LAPW_xc_field_map(density, q).sample(rho, tau);
+        double sum{0};
+        for (size_t j = 0; j < v.rho.size(); ++j) {
+            sum += v.rho[j] * d.rho[j] + v.tau[j] * d.tau[j];
+        }
+        for (size_t j = 0; j < v.gradient.size(); ++j) {
+            sum += v.gradient[j] * d.gradient[j];
+        }
+        ctx.comm().allreduce(&sum, 1);
+        return sum;
+    };
+    int failed{0};
+    constexpr double h = 2e-6;
+    for (int j : {0, 1}) {
+        double fd = (f(h, j) - f(-h, j)) / (2 * h);
+        if (!p.empty()) {
+            failed |= !std::isfinite(fd) || std::abs(fd - a.points[j][0]) > 1e-6;
+            if (j == 0) {
+                failed |= std::abs(fd + a.atoms(0, 0)) > 1e-6;
+            }
+        }
+    }
+    auto q = p;
+    if (!q.empty()) {
+        q[0][0] -= 6;
+    }
+    auto unwrapped = LAPW_xc_field_map(density, q).geometry_adjoint(rho, tau, d);
+    if (!q.empty()) {
+        for (int x = 0; x < 3; ++x) {
+            failed |= std::abs(a.lattice(x, 0) - unwrapped.lattice(x, 0) + a.points[0][x]) > 1e-8;
+        }
+    }
+    ctx.comm().allreduce(&failed, 1);
+    return failed;
+}
 
 int
 test_lapw_xc_scf(bool collinear)
@@ -154,7 +229,7 @@ test_lapw_xc_scf(bool collinear)
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
         return 1;
     }
-    return 0;
+    return check_sampling_derivative(gs.density(), centre);
 }
 
 int
