@@ -360,7 +360,7 @@ class Spline : public Radial_grid<U>
     interpolation_adjoint(mdarray<T, 2> const& dcoeffs__) const
     {
         int n = this->num_points();
-        if (n < 4 || dcoeffs__.size(0) != n || dcoeffs__.size(1) != 4) {
+        if (n < 4 || dcoeffs__.size(0) != static_cast<size_t>(n) || dcoeffs__.size(1) != 4) {
             RTE_THROW("spline interpolation adjoint: incompatible coefficient derivatives");
         }
         std::vector<T> dy(n - 1, 0), m(n, 0), values(n), dl(n - 1), d(n), du(n - 1);
@@ -389,6 +389,25 @@ class Spline : public Radial_grid<U>
             values[i + 1] += dy[i] / this->dx(i);
         }
         return values;
+    }
+
+    /// Weights whose dot product with nodal samples gives interpolate().integrate(0).
+    /** The weights depend only on the grid and can be reused for any samples on it. */
+    std::vector<T>
+    integration_weights() const
+    {
+        int n = this->num_points();
+        mdarray<T, 2> moments({n, 4});
+        moments.zero();
+        for (int i = 0; i < n - 1; i++) {
+            U h     = this->dx(i);
+            U power = h;
+            for (int k = 0; k < 4; k++) {
+                moments(i, k) = power / (k + 1);
+                power *= h;
+            }
+        }
+        return interpolation_adjoint(moments);
     }
 
     /// Integrate spline with r^m prefactor.
