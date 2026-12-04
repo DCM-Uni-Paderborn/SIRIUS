@@ -205,12 +205,50 @@ test_lapw_xc_scf(bool collinear)
     // At fixed density, occupations and radial basis the band-energy derivative is the valence XC contraction.
     auto basis = potential.create_lapw_basis();
     double core_term{0};
+    double core_response_error{0};
     if (ctx.comm().rank() == 0) {
-        auto const& core = *basis->radial_basis(atom_index_t::global(0)).point_core_;
+        auto const& rb   = basis->radial_basis(atom_index_t::global(0));
+        auto const& core = *rb.point_core_;
         auto const& xc   = potential.lapw_point_xc()->core[0];
         for (size_t ir = 0; ir < core.rho.size(); ++ir) {
             core_term += core.rho[ir] * xc[0][ir] + core.tau[ir] * xc[1][ir];
         }
+        if (collinear) {
+            std::vector<double> dv = radial.values();
+            auto const& vs         = rb.spherical_potential_;
+            auto tangent           = core.orbital_response(type, vs, xc, dv, xc).at(0).front();
+            auto perturbed         = [&](double h) {
+                auto v = vs;
+                auto x = xc;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    v[i] += h * dv[i];
+                    for (auto& f : x) {
+                        f[i] *= 1 + h;
+                    }
+                }
+                return lapw_point_core_t(type, v, std::move(x)).states.at(0).front();
+            };
+            constexpr double h = 1e-3;
+            auto p = perturbed(h), m = perturbed(-h);
+            auto check = [&](double plus, double minus, double deriv) {
+                double fd = (plus - minus) / (2 * h);
+                if (!std::isfinite(fd) || !std::isfinite(deriv)) {
+                    core_response_error = std::numeric_limits<double>::infinity();
+                } else {
+                    core_response_error = std::max(core_response_error, std::abs(fd - deriv) / (1 + std::abs(fd)));
+                }
+            };
+            check(p.energy, m.energy, tangent.energy);
+            for (size_t i = 0; i < dv.size(); ++i) {
+                check(p.rho[i], m.rho[i], tangent.rho[i]);
+                check(p.tau[i], m.tau[i], tangent.tau[i]);
+            }
+        }
+    }
+    ctx.comm().bcast(&core_response_error, 1, 0);
+    if (core_response_error > 2e-5) {
+        std::cerr << "Occupied-core response error: " << core_response_error << '\n';
+        return 1;
     }
     ctx.comm().bcast(&core_term, 1, 0);
     auto bands = [&](double scale) {

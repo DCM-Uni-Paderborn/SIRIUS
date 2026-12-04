@@ -91,6 +91,41 @@ struct lapw_point_core_t
                             Spline<double>(type.radial_grid(), rho).integrate(2));
     }
 
+    /// Directional derivatives in the same shell order and phase as the occupied orbitals.
+    auto
+    orbital_response(Atom_type const& type, std::vector<double> const& vs, std::array<std::vector<double>, 2> xc,
+                     std::vector<double> dvs, std::array<std::vector<double>, 2> dxc) const
+    {
+        decltype(states) result;
+        if (states.empty()) {
+            return result;
+        }
+        if (dvs.size() != static_cast<size_t>(type.num_mt_points()) || vs.size() != dvs.size()) {
+            RTE_THROW("invalid occupied-core potential direction");
+        }
+        auto [grid, v] = core_radial_problem(type, vs);
+        // The free-atom tail follows the potential shift at the muffin-tin boundary.
+        double boundary_shift = dvs.back();
+        dvs.resize(grid.num_points(), boundary_shift);
+        for (int i = 0; i < 2; ++i) {
+            if (xc[i].size() != vs.size() || dxc[i].size() != vs.size()) {
+                RTE_THROW("invalid occupied-core XC fields");
+            }
+            xc[i].resize(grid.num_points(), 0.0);
+            dxc[i].resize(grid.num_points(), 0.0);
+        }
+        for (auto const& [l, occupied] : states) {
+            Radial_core_solver solver(grid, l, type.zn(), v, 0, type.mt_radius(), {},
+                                      type.parameters().core_relativity());
+            auto response = solver.solve_response(static_cast<int>(occupied.size()), xc[0], xc[1], dvs, dxc[0], dxc[1],
+                                                  &occupied);
+            for (auto& shell : response) {
+                result[l].push_back(std::move(shell.derivative));
+            }
+        }
+        return result;
+    }
+
     /// Remove occupied core components without changing the boundary matching of the AW/LO functions.
     void
     project(int l, Radial_grid<double> const& grid, radial_solver_result_t& f) const
