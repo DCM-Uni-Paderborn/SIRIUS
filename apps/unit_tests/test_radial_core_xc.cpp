@@ -27,7 +27,7 @@ test_radial_core_xc()
         minus[i] *= -h;
     }
     for (auto rel : {relativity_t::none, relativity_t::zora}) {
-        Radial_core_solver solver(grid, 0, 2, v, 128, 0, {}, rel);
+        Radial_core_solver solver(grid, 0, 2, v, 128, 0, false, {}, rel);
         auto response      = solver.solve_response(1, zero, zero, zero, zero, dt).front();
         auto const& state  = response.value;
         double ep          = solver.solve(1, zero, plus).front().energy;

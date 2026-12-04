@@ -160,6 +160,24 @@ class bspline_basis
         return v;
     }
 
+    double
+    deriv2(int i__, int k__, double x__) const
+    {
+        if (k__ <= 2) {
+            return 0.0;
+        }
+        double v{0};
+        double d0 = knots_[i__ + k__ - 1] - knots_[i__];
+        if (d0 > 0) {
+            v += double(k__ - 1) / d0 * deriv(i__, k__ - 1, x__);
+        }
+        double d1 = knots_[i__ + k__] - knots_[i__ + 1];
+        if (d1 > 0) {
+            v -= double(k__ - 1) / d1 * deriv(i__ + 1, k__ - 1, x__);
+        }
+        return v;
+    }
+
   public:
     /// Constructor.
     bspline_basis()
@@ -282,6 +300,16 @@ class bspline_basis
             x__ = std::nextafter(x__, knots_.front());
         }
         return deriv(i__, order, x__);
+    }
+
+    /// Evaluate the second derivative, using the left-sided limit at the right boundary.
+    double
+    deriv2(int i__, double x__) const
+    {
+        if (x__ == knots_.back()) {
+            x__ = std::nextafter(x__, knots_.front());
+        }
+        return deriv2(i__, order, x__);
     }
 
     /// Number of knots.
