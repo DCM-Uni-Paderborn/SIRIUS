@@ -27,6 +27,10 @@
 #include "lapw/sum_fg_fl_yg.hpp"
 #include "lapw/generate_sbessel_mt.hpp"
 #include "density.hpp"
+#include "lapw_xc_atom.hpp"
+#include "radial/radial_core_solver.hpp"
+#include <exception>
+#include <map>
 
 namespace sirius {
 
@@ -35,10 +39,13 @@ namespace sirius {
  *  of the muffin-tin is extended to effective infinity and spherical potential outside muffin-tin is approximated
  *  with alpha/r + beta tail. Bound states are found and accumulated in the core charge density. */
 static auto
-generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel__, std::vector<double> const& vs__,
-                             std::vector<double> const& previous_energies__, std::vector<double>& rho_core__)
+generate_core_charge_density(lapw_radial_basis_t const& atom_class__, relativity_t core_rel__,
+                             std::vector<double> const& vs__, std::vector<double> const& previous_energies__, std::vector<double>& rho_core__,
+                             std::vector<double>& tau_core__, std::array<std::vector<double>, 2> const* core_xc__)
 {
+    auto const& atom_type__ = atom_class__.atom_type();
     std::fill(rho_core__.begin(), rho_core__.end(), 0.0);
+    std::fill(tau_core__.begin(), tau_core__.end(), 0.0);
 
     struct result_t
     {
@@ -51,40 +58,17 @@ generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel
     if (atom_type__.num_core_electrons() == 0.0) {
         return result_t();
     }
+    if (core_xc__ && core_rel__ != relativity_t::none && core_rel__ != relativity_t::zora &&
+        core_rel__ != relativity_t::dirac) {
+        RTE_THROW("tau-dependent radial cores require nonrelativistic, ZORA or Dirac core states");
+    }
 
     int nmtp = atom_type__.num_mt_points();
     int zn   = atom_type__.zn();
 
-    auto get_free_atom_grid = [&]() {
-        std::vector<double> free_atom_grid(nmtp);
-        for (int i = 0; i < nmtp; i++) {
-            free_atom_grid[i] = atom_type__.radial_grid(i);
-        }
-
-        /* extend radial grid */
-        double x  = atom_type__.radial_grid(nmtp - 1);
-        double dx = atom_type__.radial_grid().dx(nmtp - 2);
-        while (x + dx < atom_type__.free_atom_radial_grid().last()) {
-            x += dx;
-            free_atom_grid.push_back(x);
-            dx *= 1.025;
-        }
-        return Radial_grid_ext<double>(static_cast<int>(free_atom_grid.size()), free_atom_grid.data());
-    };
-
-    auto rgrid = get_free_atom_grid();
-
-    /* cook effective potential from muffin-tin part and tail */
-    double beta = vs__[nmtp - 1] - atom_type__.free_atom_potential(atom_type__.mt_radius());
-    std::vector<double> veff(rgrid.num_points());
-    for (int ir = 0; ir < nmtp; ir++) {
-        /* muffin-tin part */
-        veff[ir] = vs__[ir];
-    }
-    for (int ir = nmtp; ir < rgrid.num_points(); ir++) {
-        /* long range tail */
-        veff[ir] = atom_type__.free_atom_potential(rgrid.x(ir)) + beta;
-    }
+    auto problem      = atom_type__.core_radial_problem(vs__);
+    auto const& rgrid = problem.first;
+    auto const& veff  = problem.second;
 
     /* write spherical potential */
     if (false) {
@@ -112,33 +96,56 @@ generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel
     };
 
     mdarray<double, 2> rho_t({rgrid.num_points(), atom_type__.num_atomic_levels()});
+    mdarray<double, 2> tau_t({nmtp, atom_type__.num_atomic_levels()});
     rho_t.zero();
-    std::exception_ptr eptr{nullptr};
-    #pragma omp parallel for
-    for (int ist = 0; ist < atom_type__.num_atomic_levels(); ist++) {
-        if (atom_type__.atomic_level(ist).core) {
-            try {
-                /* search for the bound state */
-                auto bs = find_bound_state(ist);
-
-                auto& rho = bs.rho();
-                for (int i = 0; i < rgrid.num_points(); i++) {
-                    rho_t(i, ist) = atom_type__.atomic_level(ist).occupancy * rho(i) / fourpi;
+    tau_t.zero();
+    if (core_xc__) {
+        auto states = atom_class__.solve_occupied_core_states(rgrid, veff, *core_xc__, core_rel__);
+        for (int ist = 0; ist < atom_type__.num_atomic_levels(); ist++) {
+            auto const& level = atom_type__.atomic_level(ist);
+            if (level.core && level.occupancy > 0) {
+                int channel       = radial_core_channel(level.l, level.k, core_rel__);
+                auto const& state = states.at(channel)[level.n - level.l - 1];
+                level_energy[ist] = state.energy;
+                for (int ir = 0; ir < rgrid.num_points(); ir++) {
+                    rho_t(ir, ist) = level.occupancy * state.rho[ir];
                 }
+                for (int ir = 0; ir < nmtp; ir++) {
+                    tau_t(ir, ist) = level.occupancy * state.tau[ir];
+                }
+            }
+        }
+    } else {
+        std::exception_ptr error;
+#pragma omp parallel for
+        for (int ist = 0; ist < atom_type__.num_atomic_levels(); ist++) {
+            try {
+                if (atom_type__.atomic_level(ist).core) {
+                    auto bs = find_bound_state(ist);
 
-                level_energy[ist] = bs.enu();
+                    auto& rho = bs.rho();
+                    for (int i = 0; i < rgrid.num_points(); i++) {
+                        rho_t(i, ist) = atom_type__.atomic_level(ist).occupancy * rho(i) / fourpi;
+                    }
+                    for (int i = 0; i < nmtp; i++) {
+                        tau_t(i, ist) =
+                                atom_type__.atomic_level(ist).occupancy * bs.positive_kinetic_density()(i) / fourpi;
+                    }
+
+                    level_energy[ist] = bs.enu();
+                }
             } catch (...) {
-                #pragma omp critical
+#pragma omp critical(radial_core_failure)
                 {
-                    if (!eptr) {
-                        eptr = std::current_exception();
+                    if (!error) {
+                        error = std::current_exception();
                     }
                 }
             }
         }
-    }
-    if (eptr) {
-        std::rethrow_exception(eptr);
+        if (error) {
+            std::rethrow_exception(error);
+        }
     }
 
     /* charge density */
@@ -148,6 +155,9 @@ generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel
         if (atom_type__.atomic_level(ist).core) {
             for (int i = 0; i < rgrid.num_points(); i++) {
                 rho(i) += rho_t(i, ist);
+            }
+            for (int i = 0; i < nmtp; i++) {
+                tau_core__[i] += tau_t(i, ist);
             }
         }
     }
@@ -170,7 +180,7 @@ generate_core_charge_density(Atom_type const& atom_type__, relativity_t core_rel
         }
     }
 
-    return result_t{core_leakage, core_eval_sum, std::move(level_energy)};
+    return result_t{core_leakage, core_eval_sum, level_energy};
 }
 
 #if defined(SIRIUS_GPU)
@@ -228,14 +238,13 @@ Density::Density(Simulation_context& ctx__, bool kinetic_density__)
 
     using spf = Smooth_periodic_function<double>;
 
-    if (external_xc_registered_) {
+    if (ctx_.cb().external_xc_) {
         validate_external_xc_context(ctx_);
     }
-    if (kinetic_density__ || ctx_.meta_gga() || external_xc_registered_) {
-        if (ctx_.processing_unit() != device_t::CPU || ctx_.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
-            ctx_.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || ctx_.num_mag_dims() == 3 ||
-            ctx_.so_correction() || ctx_.full_potential() || (unit_cell_.num_paw_atoms() && !external_xc_registered_)) {
-            RTE_THROW("kinetic density requires CPU scalar/collinear PW orbitals; PAW requires external XC");
+    if (external_xc_registered_ || kinetic_density__ || ctx_.meta_gga()) {
+        if (ctx_.num_mag_dims() == 3 || ctx_.so_correction() ||
+            (ctx_.full_potential() && ctx_.valence_relativity() != relativity_t::none && !external_xc_registered_)) {
+            RTE_THROW("kinetic-density storage requires scalar or collinear spin");
         }
         kinetic_density_ = std::make_unique<Field4D>(ctx_, lmax_t(ctx_.lmax_rho()));
         kinetic_density_->zero();
@@ -283,12 +292,23 @@ Density::update()
     } else {
         core_level_energies_.clear();
         int nc = unit_cell_.num_atom_symmetry_classes();
+        core_kinetic_density_ready_ = false;
         ae_core_charge_density_.resize(nc);
+        ae_core_kinetic_density_.resize(nc);
         core_eval_sum_.resize(nc);
         core_leakage_.resize(nc);
         for (int ic = 0; ic < nc; ic++) {
             ae_core_charge_density_[ic].resize(unit_cell_.atom_symmetry_class(ic).atom_type().num_mt_points());
+            ae_core_kinetic_density_[ic].resize(ae_core_charge_density_[ic].size());
         }
+        std::vector<std::vector<double>> starting_potential(unit_cell_.num_atom_symmetry_classes());
+        for (int ic = 0; ic < unit_cell_.num_atom_symmetry_classes(); ic++) {
+            auto const& type = unit_cell_.atom_symmetry_class(ic).atom_type();
+            for (double r : type.radial_grid().values()) {
+                starting_potential[ic].push_back(type.free_atom_potential(r));
+            }
+        }
+        lapw_basis_ = std::make_shared<LAPW_radial_basis>(unit_cell_, ctx_.valence_relativity(), starting_potential);
     }
 }
 
@@ -424,10 +444,6 @@ Density::initial_density_pseudo()
                     auto ff = std::conj(ctx_.gvec_phase_factor(ig, ia)) * f;
                     auto v  = unit_cell_.atom(ia).vector_field();
                     mag(0).rg().f_pw_local(igloc) += v[2] * ff;
-                    if (ctx_.num_mag_dims() == 3) {
-                        mag(1).rg().f_pw_local(igloc) += v[0] * ff;
-                        mag(2).rg().f_pw_local(igloc) += v[1] * ff;
-                    }
                 }
             }
             for (int j = 0; j < ctx_.num_mag_dims(); j++) {
@@ -1181,8 +1197,9 @@ add_k_point_contribution_dm_pwpp(Simulation_context& ctx__, K_point<T>& kp__, de
 void
 Density::normalize()
 {
-    double nel   = rho().integrate().total;
-    double scale = unit_cell_.num_electrons() / nel;
+    double nel    = rho().integrate().total;
+    double target = unit_cell_.num_electrons() - (ctx_.full_potential() ? ctx_.cfg().parameters().extra_charge() : 0.0);
+    double scale  = target / nel;
 
     /* renormalize interstitial part */
     for (int ir = 0; ir < ctx_.spfft<double>().local_slice_size(); ir++) {
@@ -1210,13 +1227,14 @@ Density::check_num_electrons() const
         nel = rho().rg().f_0().real() * unit_cell_.omega();
     }
 
-    /* check the number of electrons */
-    if (std::abs(nel - unit_cell_.num_electrons()) > 1e-5 && ctx_.comm().rank() == 0) {
+    // Only PP density contains the uniform background used to neutralize a charged cell.
+    double target = unit_cell_.num_electrons() - (ctx_.full_potential() ? ctx_.cfg().parameters().extra_charge() : 0.0);
+    if (std::abs(nel - target) > 1e-5 && ctx_.comm().rank() == 0) {
         std::stringstream s;
         s << "wrong number of electrons" << std::endl
           << "  obtained value : " << nel << std::endl
-          << "  target value : " << unit_cell_.num_electrons() << std::endl
-          << "  difference : " << std::abs(nel - unit_cell_.num_electrons()) << std::endl;
+          << "  target value : " << target << std::endl
+          << "  difference : " << std::abs(nel - target) << std::endl;
         if (ctx_.full_potential()) {
             s << "  total core leakage : " << core_leakage();
             for (int ic = 0; ic < unit_cell_.num_atom_symmetry_classes(); ic++) {
@@ -1232,26 +1250,37 @@ Density::check_num_electrons() const
 
 template <typename T>
 void
-Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__, bool add_core__,
-                  bool transform_to_rg__)
+Density::generate(K_point_set const& ks__, std::shared_ptr<LAPW_radial_basis> lapw_basis__, bool symmetrize__,
+                  bool add_core__, bool transform_to_rg__)
 {
     PROFILE("sirius::Density::generate");
-    if (bool(ctx_.cb().external_xc_) != external_xc_registered_) {
-        RTE_THROW("external XC registration cannot change during SCF");
-    }
     power::Profile p1("generate_dens");
 
-    generate_valence<T>(ks__, lapw_basis__);
+    if (bool(ctx_.cb().external_xc_) != external_xc_registered_) {
+        RTE_THROW("external XC registration cannot change after constructing the density");
+    }
+
+    set_lapw_basis(std::move(lapw_basis__));
+    generate_valence<T>(ks__, lapw_basis_.get());
 
     if (kinetic_density_) {
         auto tau = generate_smooth_kinetic_density<T>(ks__);
         for (int ig = 0; ig < ctx_.gvec().count(); ig++) {
+            if (ctx_.num_mag_dims() == 3) {
+                for (int j = 0; j < 4; j++) {
+                    kinetic_density_->component(j).rg().f_pw_local(ig) = tau[j].f_pw_local(ig);
+                }
+                continue;
+            }
             auto up = tau[0].f_pw_local(ig);
             auto dn = ctx_.num_spins() == 2 ? tau[1].f_pw_local(ig) : std::complex<double>(0);
             kinetic_density_->scalar().rg().f_pw_local(ig) = up + dn;
             if (ctx_.num_spins() == 2) {
                 kinetic_density_->vector(0).rg().f_pw_local(ig) = up - dn;
             }
+        }
+        if (ctx_.full_potential()) {
+            generate_mt_kinetic_density(add_core__);
         }
         if (symmetrize__) {
             symmetrize_field4d(*kinetic_density_);
@@ -1380,7 +1409,7 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
         sirius::symmetrize_density_matrix(unit_cell_, ctx_.rotm_ylm(), *density_matrix_, ctx_.num_mag_comp());
         for (int ia = 0; ia < ctx_.unit_cell().num_atoms(); ia++) {
             auto& type     = ctx_.unit_cell().atom(ia).type();
-            auto const& rb = lapw_basis__->radial_basis(atom_index_t::global(ia));
+            auto const& rb = lapw_basis().radial_basis(atom_index_t::global(ia));
             out << "atom : " << ia << std::endl;
             for (int l = 0; l < 4; l++) {
                 int nrf = type.indexr().max_order(l);
@@ -1457,11 +1486,11 @@ Density::generate(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__
 }
 
 template void
-Density::generate<double>(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__,
+Density::generate<double>(K_point_set const& ks__, std::shared_ptr<LAPW_radial_basis> lapw_basis__, bool symmetrize__,
                           bool add_core__, bool transform_to_rg__);
 #if defined(SIRIUS_USE_FP32)
 template void
-Density::generate<float>(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__, bool symmetrize__,
+Density::generate<float>(K_point_set const& ks__, std::shared_ptr<LAPW_radial_basis> lapw_basis__, bool symmetrize__,
                          bool add_core__, bool transform_to_rg__);
 #endif
 
@@ -1490,7 +1519,6 @@ void
 Density::generate_valence(K_point_set const& ks__, LAPW_radial_basis const* lapw_basis__)
 {
     PROFILE("sirius::Density::generate_valence");
-
     if (ctx_.full_potential() && !lapw_basis__) {
         RTE_THROW("LAPW density generation requires a radial basis");
     }
@@ -2040,8 +2068,11 @@ Density::density_matrix_aux(typename atom_index_t::global ia__) const
             auto idx12 = packed_index(xi1, xi2);
             switch (ctx_.num_mag_dims()) {
                 case 3: {
-                    dm(idx12, 2) = 2 * std::real(this->density_matrix(ia__)(xi2, xi1, 2));
-                    dm(idx12, 3) = -2 * std::imag(this->density_matrix(ia__)(xi2, xi1, 2));
+                    // Real basis products symmetrize spatial indices, but D_ud
+                    // itself is not Hermitian. Retain both transverse cross terms.
+                    auto transverse = this->density_matrix(ia__)(xi2, xi1, 2) + this->density_matrix(ia__)(xi1, xi2, 2);
+                    dm(idx12, 2)    = std::real(transverse);
+                    dm(idx12, 3)    = -std::imag(transverse);
                 }
                 case 1: {
                     dm(idx12, 0) = std::real(this->density_matrix(ia__)(xi2, xi1, 0) +
@@ -2084,6 +2115,7 @@ void
 Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
 {
     auto func_prop    = mixer::periodic_function_property();
+    auto tau_prop     = mixer::periodic_function_property_tau();
     auto func_prop1   = mixer::periodic_function_property_rho_pw(true);
     auto func_prop2   = mixer::periodic_function_property_mag_pw(true);
     auto density_prop = mixer::density_function_property();
@@ -2091,16 +2123,27 @@ Density::mixer_init(config_t::mixer_t const& mixer_cfg__)
     auto hubbard_prop = mixer::hubbard_matrix_function_property();
 
     /* create mixer */
-    this->mixer_ =
-            mixer::Mixer_factory<Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
-                                 Periodic_function<double>, density_matrix_t, PAW_density<double>, Hubbard_matrix,
-                                 Periodic_function<double>, Periodic_function<double>>(mixer_cfg__);
+    this->mixer_ = mixer::Mixer_factory<Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
+                                        Periodic_function<double>, density_matrix_t, PAW_density<double>,
+                                        Hubbard_matrix, Periodic_function<double>, Periodic_function<double>,
+                                        Periodic_function<double>, Periodic_function<double>>(mixer_cfg__);
 
     if (kinetic_density_) {
-        this->mixer_->initialize_function<7>(func_prop, kinetic_density_->scalar(), ctx_);
-        if (ctx_.num_spins() == 2) {
-            this->mixer_->initialize_function<8>(func_prop, kinetic_density_->vector(0), ctx_);
-        }
+        auto initialize_tau = [&](auto index) {
+            constexpr int j = decltype(index)::value;
+            if (j <= ctx_.num_mag_dims()) {
+                if (ctx_.full_potential()) {
+                    mixer_->initialize_function<7 + j>(tau_prop, kinetic_density_->component(j), ctx_,
+                                                       [&](int ia) { return lmax_t(ctx_.lmax_rho()); });
+                } else {
+                    mixer_->initialize_function<7 + j>(tau_prop, kinetic_density_->component(j), ctx_);
+                }
+            }
+        };
+        initialize_tau(std::integral_constant<int, 0>{});
+        initialize_tau(std::integral_constant<int, 1>{});
+        initialize_tau(std::integral_constant<int, 2>{});
+        initialize_tau(std::integral_constant<int, 3>{});
     }
 
     if (ctx_.full_potential()) {
@@ -2153,6 +2196,10 @@ Density::mixer_input()
         if (ctx_.num_spins() == 2) {
             mixer_->set_input<8>(kinetic_density_->vector(0));
         }
+        if (ctx_.num_mag_dims() == 3) {
+            mixer_->set_input<9>(kinetic_density_->vector(1));
+            mixer_->set_input<10>(kinetic_density_->vector(2));
+        }
     }
     if (ctx_.num_mag_dims() > 0) {
         mixer_->set_input<1>(component(1));
@@ -2184,6 +2231,10 @@ Density::mixer_output()
         if (ctx_.num_spins() == 2) {
             mixer_->get_output<8>(kinetic_density_->vector(0));
         }
+        if (ctx_.num_mag_dims() == 3) {
+            mixer_->get_output<9>(kinetic_density_->vector(1));
+            mixer_->get_output<10>(kinetic_density_->vector(2));
+        }
         kinetic_density_->fft_transform(-1);
     }
     if (ctx_.num_mag_dims() > 0) {
@@ -2206,6 +2257,15 @@ Density::mixer_output()
 
     /* transform mixed density to plane-wave domain */
     this->fft_transform(-1);
+    if (ctx_.full_potential()) {
+        // Mixer algebra operates on owned spheres; point sampling needs every sphere on every rank.
+        for (int j = 0; j < ctx_.num_mag_dims() + 1; j++) {
+            component(j).mt().sync(unit_cell_.spl_num_atoms());
+            if (kinetic_density_) {
+                kinetic_density_->component(j).mt().sync(unit_cell_.spl_num_atoms());
+            }
+        }
+    }
 }
 
 double
@@ -2317,12 +2377,12 @@ Density::save(std::string name__) const
     if (kinetic_density_) {
         if (ctx_.comm().rank() == 0) {
             HDF5_tree fout(name__, hdf5_access_t::read_write);
-            for (int j = 0; j < ctx_.num_spins(); j++) {
+            for (int j = 0; j <= ctx_.num_mag_dims(); j++) {
                 fout.create_node("kinetic_density_" + std::to_string(j));
             }
         }
         ctx_.comm().barrier();
-        for (int j = 0; j < ctx_.num_spins(); j++) {
+        for (int j = 0; j <= ctx_.num_mag_dims(); j++) {
             kinetic_density_->component(j).hdf5_write(name__, "kinetic_density_" + std::to_string(j));
         }
     }
@@ -2354,6 +2414,8 @@ Density::save(std::string name__) const
 void
 Density::load(std::string name__)
 {
+    core_kinetic_density_ready_ = false;
+
     core_level_energies_.clear();
     HDF5_tree fin(name__, hdf5_access_t::read_only);
 
@@ -2368,7 +2430,7 @@ Density::load(std::string name__)
     rho().hdf5_read(name__, "density", gv);
     rho().rg().fft_transform(1);
     if (kinetic_density_) {
-        for (int j = 0; j < ctx_.num_spins(); j++) {
+        for (int j = 0; j <= ctx_.num_mag_dims(); j++) {
             kinetic_density_->component(j).hdf5_read(name__, "kinetic_density_" + std::to_string(j), gv);
         }
         kinetic_density_->fft_transform(1);
@@ -2392,25 +2454,52 @@ Density::load(std::string name__)
 }
 
 void
-Density::generate_core_charge_density(std::vector<std::vector<double>> const& vs__)
+Density::generate_core_charge_density(std::vector<std::vector<double>> const& vs__,
+                                      std::vector<std::array<std::vector<double>, 2>> const& core_xc__)
 {
     if (!ctx_.full_potential()) {
         return;
     }
     PROFILE("sirius::Density::generate_core_charge_density");
+    core_kinetic_density_ready_ = false;
+
+    int has_xc = !core_xc__.empty(), has_xc_min = has_xc, has_xc_max = has_xc;
+    ctx_.comm().allreduce<int, mpi::op_t::min>(&has_xc_min, 1);
+    ctx_.comm().allreduce<int, mpi::op_t::max>(&has_xc_max, 1);
+    if (has_xc_min != has_xc_max) {
+        RTE_THROW("radial core XC covector presence differs between context ranks");
+    }
 
     auto& spl_idx = unit_cell_.spl_num_atom_symmetry_classes();
 
+    auto rho = ae_core_charge_density_, tau = ae_core_kinetic_density_;
+    auto leakage = core_leakage_, eval_sum = core_eval_sum_;
+    auto energies = core_level_energies_;
+    energies.resize(spl_idx.local_size());
     mpi::pstdout pout(ctx_.comm());
     ctx_.comm().collective_call([&] {
-        core_level_energies_.resize(spl_idx.local_size());
+        int nc = unit_cell_.num_atom_symmetry_classes();
+        if (vs__.size() != nc || (!core_xc__.empty() && core_xc__.size() != nc)) {
+            RTE_THROW("radial core solve: incompatible atom-class count");
+        }
+        for (int ic = 0; ic < nc; ic++) {
+            int nr     = unit_cell_.atom_symmetry_class(ic).atom_type().num_mt_points();
+            auto valid = [nr](std::vector<double> const& field) {
+                return field.size() == nr &&
+                       std::all_of(field.begin(), field.end(), [](double v) { return std::isfinite(v); });
+            };
+            if (!valid(vs__[ic]) || (!core_xc__.empty() && (!valid(core_xc__[ic][0]) || !valid(core_xc__[ic][1])))) {
+                RTE_THROW("radial core solve: invalid potential or XC covector");
+            }
+        }
         for (auto it : spl_idx) {
-            auto& energies = core_level_energies_[it.li];
-            auto& type     = unit_cell_.atom_symmetry_class(it.i).atom_type();
-            auto result    = ::sirius::generate_core_charge_density(type, ctx_.core_relativity(), vs__[it.i], energies,
-                                                                    ae_core_charge_density_[it.i]);
-            core_leakage_[it.i]  = result.core_leakage;
-            core_eval_sum_[it.i] = result.core_eval_sum;
+            auto const& atom_class = lapw_basis().radial_basis_for_class(it.i);
+            auto const& type       = atom_class.atom_type();
+            auto result =
+                    ::sirius::generate_core_charge_density(atom_class, ctx_.core_relativity(), vs__[it.i], energies[it.li], rho[it.i],
+                                                           tau[it.i], core_xc__.empty() ? nullptr : &core_xc__[it.i]);
+            leakage[it.i]  = result.core_leakage;
+            eval_sum[it.i] = result.core_eval_sum;
             pout << "atom class : " << it.i << std::endl;
             for (int ist = 0; ist < type.num_atomic_levels(); ist++) {
                 if (type.atomic_level(ist).core) {
@@ -2419,16 +2508,22 @@ Density::generate_core_charge_density(std::vector<std::vector<double>> const& vs
                          << std::endl;
                 }
             }
-            energies = std::move(result.level_energy);
+            energies[it.li] = std::move(result.level_energy);
         }
     });
     for (auto ic = begin_global(spl_idx); ic != end_global(spl_idx); ic++) {
         auto rank = spl_idx.location(ic).ib;
-        ctx_.comm().bcast(ae_core_charge_density_[ic].data(),
-                          unit_cell_.atom_symmetry_class(ic).atom_type().num_mt_points(), rank);
-        ctx_.comm().bcast(&core_leakage_[ic], 1, rank);
-        ctx_.comm().bcast(&core_eval_sum_[ic], 1, rank);
+        ctx_.comm().bcast(rho[ic].data(), unit_cell_.atom_symmetry_class(ic).atom_type().num_mt_points(), rank);
+        ctx_.comm().bcast(tau[ic].data(), unit_cell_.atom_symmetry_class(ic).atom_type().num_mt_points(), rank);
+        ctx_.comm().bcast(&leakage[ic], 1, rank);
+        ctx_.comm().bcast(&eval_sum[ic], 1, rank);
     }
+    core_level_energies_        = std::move(energies);
+    ae_core_charge_density_     = std::move(rho);
+    ae_core_kinetic_density_    = std::move(tau);
+    core_leakage_               = std::move(leakage);
+    core_eval_sum_              = std::move(eval_sum);
+    core_kinetic_density_ready_ = true;
     RTE_OUT(ctx_.out(3)) << pout.flush(0);
 }
 
