@@ -61,10 +61,8 @@ lapw_so_angular(Atom_type const& type, int i, int j, int s)
  */
 auto
 generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
-             std::vector<Spheric_function_set<double, atom_index_t>*> const& vns__, int ia__)
+             std::vector<Spheric_function_set<double, atom_index_t>*> const& vns__, int ia__, bool parallel_lm__)
 {
-    PROFILE("sirius::generate_h_L");
-
     int lmax_pot     = type__.parameters().lmax_pot();
     int lmmax        = sf::lmmax(lmax_pot);
     int nmtp         = type__.num_mt_points();
@@ -83,7 +81,14 @@ generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
 
     bool simple = type__.parameters().cfg().settings().simple_lapw_ri();
     std::vector<Spline<double>> radial;
-    if (!simple) {
+    std::vector<double> weights;
+    if (simple) {
+        auto const& grid = type__.radial_grid();
+        weights = Spline<double>(grid).integration_weights();
+        for (int ir = 0; ir < nmtp; ir++) {
+            weights[ir] *= grid.x(ir) * grid.x(ir);
+        }
+    } else {
         for (int i = 0; i < nrf; i++) {
             radial.emplace_back(type__.radial_grid());
             for (int ir = 0; ir < nmtp; ir++) {
@@ -93,12 +98,12 @@ generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
         }
     }
 
-#pragma omp parallel for
+#pragma omp parallel for if (parallel_lm__)
     for (int lm = 0; lm < lmmax; lm++) {
         int l = l_by_lm[lm];
         for (int component = 0; component <= num_mag_dims; component++) {
             int field_index = component ? idx_map[component - 1] : 0;
-            Spline<double> field(type__.radial_grid()), integrand(type__.radial_grid());
+            Spline<double> field(type__.radial_grid());
             if (!simple) {
                 for (int ir = 0; ir < nmtp; ir++) {
                     field(ir) = (*vns__[field_index])[ia__](lm, ir);
@@ -116,11 +121,11 @@ generate_h_L(Atom_type const& type__, lapw_radial_basis_t const& rb__,
                     if (!component && !lm) {
                         value = rb__.h_spherical_integral(i1, i2);
                     } else if (simple) {
+                        value = 0.0;
                         for (int ir = 0; ir < nmtp; ir++) {
-                            integrand(ir) = (*vns__[field_index])[ia__](lm, ir) * rb__.radial_function(ir, i1) *
-                                            rb__.radial_function(ir, i2) * std::pow(type__.radial_grid(ir), 2);
+                            value += (*vns__[field_index])[ia__](lm, ir) * rb__.radial_function(ir, i1) *
+                                     rb__.radial_function(ir, i2) * weights[ir];
                         }
-                        value = integrand.interpolate().integrate(0);
                     } else {
                         value = inner(radial[i1], radial[i2] * field, 2);
                     }
@@ -150,6 +155,9 @@ radial_integrals_sum_L3(std::array<std::complex<double>, N> const& coefficients_
     std::complex<double> result{0};
 
     for (auto const& g : gnt__) {
+        if (g.lm3 >= ld__) {
+            break;
+        }
         std::complex<double> z{0};
 
         for (int j = 0; j < N; j++) {
@@ -351,7 +359,7 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
             RTE_THROW("LAPW radial basis is not provided");
         }
 
-        if (ctx_.cfg().iterative_solver().type() == "exact") {
+        if (ctx_.cfg().iterative_solver().type() == "exact" || !ctx_.cfg().control().use_second_variation()) {
             this->generate_pw_coefs(potential__);
         }
 
@@ -411,8 +419,12 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
         }
 
         auto vns = potential__.mt_components();
-        #pragma omp parallel for
-        for (int ialoc = 0; ialoc < unit_cell_.spl_num_atoms().local_size(); ialoc++) {
+        PROFILE_START("sirius::Hamiltonian0|mt");
+        int nat_loc = unit_cell_.spl_num_atoms().local_size();
+        // Small cells have more matrix columns and harmonics than local atoms.
+        bool parallel_atoms = nat_loc >= omp_get_max_threads();
+        #pragma omp parallel for if (parallel_atoms)
+        for (int ialoc = 0; ialoc < nat_loc; ialoc++) {
             auto aidx  = atom_index_t::local(ialoc);
             int ia     = unit_cell_.spl_num_atoms().global_index(aidx);
             auto& atom = ctx_.unit_cell().atom(ia);
@@ -420,11 +432,12 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
 
             auto const& rb = lapw_basis_->radial_basis(atom_index_t::global(ia));
 
-            auto h_L = generate_h_L(type, rb, vns, ia);
+            auto h_L = generate_h_L(type, rb, vns, ia, !parallel_atoms);
 
             int nmt = type.mt_basis_size();
 
             /* compute muffin-tin Hamiltonian */
+            #pragma omp parallel for if (!parallel_atoms)
             for (int j2 = 0; j2 < nmt; j2++) {
                 int lm2    = type.indexb(j2).lm;
                 int idxrf2 = type.indexb(j2).idxrf;
@@ -484,6 +497,8 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
                 }
             }
         }
+        PROFILE_STOP("sirius::Hamiltonian0|mt");
+
         for (int ia = 0; ia < unit_cell_.num_atoms(); ia++) {
             int rank = unit_cell_.spl_num_atoms().location(typename atom_index_t::global(ia)).ib;
             unit_cell_.comm().bcast(hmt_[ia].at(memory_t::host), static_cast<int>(hmt_[ia].size()), rank);
@@ -620,6 +635,8 @@ void
 Hamiltonian0<T>::apply_so_correction(wf::Wave_functions<T>& psi__, std::vector<wf::Wave_functions<T>>& hpsi__) const
 {
     PROFILE("sirius::Hamiltonian0::apply_so_correction");
+
+    RTE_ASSERT(hpsi__.size() == 3);
 
     wf::spin_index s(0);
 
