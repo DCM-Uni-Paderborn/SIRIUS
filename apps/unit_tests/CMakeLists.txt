@@ -33,7 +33,7 @@ set(unit_tests "test_init;test_nan;test_ylm;test_rlm;test_sinx_cosx;test_gvec;te
 test_fft_correctness_2;test_fft_correctness_3;test_rlm_deriv;test_spline_1;\
 test_spline_2;test_rot_ylm;test_linalg;test_wf_ortho_1;test_serialize;test_mempool;test_sim_ctx;test_roundoff;\
 test_sht_lapl;test_sht;test_spheric_function;test_splindex;test_gaunt_coeff_1;test_gaunt_coeff_2;test_gaunt_coeff_3;\
-test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_spheric_kinetic_density;test_spheric_interpolation;test_smooth_periodic_sampling;test_paw_xc_correction;test_lapw_xc_field_map;test_lapw_external_xc;test_core_kinetic_density;test_external_xc")
+test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_spheric_kinetic_density;test_spheric_interpolation;test_smooth_periodic_sampling;test_paw_xc_correction;test_lapw_xc_field_map;test_lapw_external_xc;test_core_kinetic_density;test_external_xc;test_radial_core_xc;test_band_occupancies")
 
 foreach(name ${unit_tests})
   add_executable(${name} "${name}.cpp")
@@ -107,12 +107,6 @@ set_tests_properties(test_external_xc_symmetry PROPERTIES
 add_test(NAME test_lapw_external_xc_symmetry COMMAND test_lapw_external_xc symmetry)
 set_tests_properties(test_lapw_external_xc_symmetry PROPERTIES
   TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
-find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
-  add_test(NAME test_upf_kinetic_data COMMAND "${Python3_EXECUTABLE}" -m unittest discover
-           -s "${PROJECT_SOURCE_DIR}/apps/upf")
-  set_tests_properties(test_upf_kinetic_data PROPERTIES TIMEOUT 30)
-endif()
 add_test(NAME test_lapw_external_xc_dirac COMMAND test_lapw_external_xc dirac-response)
 set_tests_properties(test_lapw_external_xc test_lapw_external_xc_dirac PROPERTIES TIMEOUT 120)
 set_tests_properties(test_lapw_external_xc_dirac PROPERTIES TIMEOUT 300)

@@ -206,6 +206,8 @@ class Radial_core_solver
         }
     }
 
+    /// At fixed grid points, H_xc = sum_p [(dE/d rho_p) d rho_p/dD + (dE/d tau_p) d tau_p/dD],
+    /// where D is the radial orbital density matrix. Both field derivatives already contain the quadrature weights.
     void
     add_xc(la::dmatrix<double>& h__, std::vector<double> const& drho__, std::vector<double> const& dtau__) const
     {
