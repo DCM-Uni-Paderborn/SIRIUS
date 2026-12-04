@@ -135,6 +135,33 @@ calculate(double displacement, double strain, bool derivatives)
     return values;
 }
 
+// A dispersion correction contributes once for both electronic-structure methods.
+int
+test_dispersion_energy()
+{
+    std::map<std::string, double> const terms{{"ekin", 0}, {"exc", 0}, {"vha", 0}, {"enuc", 0},
+                                               {"valence_eval_sum", 0}, {"vxc", 0}, {"bxc", 0},
+                                               {"PAW_one_elec", 0}, {"PAW_total_energy", 0}, {"ewald", 0},
+                                               {"dftd3_energy", -0.3}, {"dftd4_energy", -0.4}};
+    for (auto method : {"full_potential_lapwlo", "pseudopotential"}) {
+        for (auto use_d3 : {false, true}) {
+            for (auto use_d4 : {false, true}) {
+                auto config = R"({"parameters":{},"control":{"processing_unit":"CPU"}})"_json;
+                config["parameters"]["electronic_structure_method"] = method;
+                config["parameters"]["dftd3_correction"] = use_d3;
+                config["parameters"]["dftd4_correction"] = use_d4;
+                Simulation_context ctx(config);
+                ctx.electronic_structure_method(method);
+                double expected = (use_d3 ? -0.3 : 0.0) + (use_d4 ? -0.4 : 0.0);
+                if (!(std::abs(ks_energy(ctx, terms) - expected) <= 1e-13)) {
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int
 main(int argc, char** argv)
 {
@@ -146,6 +173,7 @@ main(int argc, char** argv)
     double error       = std::max(std::abs(reference[1] - force_fd), std::abs(reference[2] - stress_fd));
     std::cout << "FP-LAPW XC force and stress finite-difference error: " << error << '\n';
     auto status = !std::isfinite(error) || error > 2e-6;
+    auto dispersion_status = test_dispersion_energy();
     sirius::finalize();
-    return status;
+    return status || dispersion_status;
 }
