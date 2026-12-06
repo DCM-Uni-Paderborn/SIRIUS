@@ -5,6 +5,7 @@
 
 #include "lapw_valence_fields.hpp"
 #include "lapw/valence_map.hpp"
+#include "lapw/kinetic_density.hpp"
 
 namespace sirius {
 namespace {
@@ -56,12 +57,9 @@ add_atom_fields(Atom const& atom, int ia, mdarray<double, 3> const& rf, mdarray<
                 double up      = (i == j ? 1 : 2) * std::real(dm(i, j, 0) * g.coef);
                 double dn      = ns == 2 ? (i == j ? 1 : 2) * std::real(dm(i, j, 1) * g.coef) : 0;
                 for (int ir = 0; ir < grid.num_points(); ++ir) {
-                    auto product = [&](int q) {
-                        auto ri = rf(ir, a.idxrf, q), rj = rf(ir, b.idxrf, q);
-                        return dr ? (*dr)(ir, a.idxrf, q) * rj + ri * (*dr)(ir, b.idxrf, q) : ri * rj;
-                    };
-                    double rho = product(0);
-                    double tau = (product(1) + angular * rho) / (2 * grid[ir] * grid[ir]);
+                    double rho = lapw_radial_product(rf, dr, ir, a.idxrf, b.idxrf, 0);
+                    double tau = (lapw_radial_product(rf, dr, ir, a.idxrf, b.idxrf, 1) + angular * rho) /
+                                 (2 * grid[ir] * grid[ir]);
                     fields.rho.scalar().mt()[ia](g.lm3, ir) += (up + dn) * rho;
                     fields.tau.scalar().mt()[ia](g.lm3, ir) += (up + dn) * tau;
                     if (ns == 2) {

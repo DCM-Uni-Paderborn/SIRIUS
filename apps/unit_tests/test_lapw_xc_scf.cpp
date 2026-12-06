@@ -87,6 +87,43 @@ check_sampling_derivative(Density const& density, std::array<double, 3> centre)
     return failed;
 }
 
+std::vector<std::complex<double>>
+matrix_values(K_point_set& ks, Hamiltonian0<double> const& h, LAPW_matrix_response const* tangent = nullptr)
+{
+    auto& ctx = ks.ctx();
+    std::vector<std::complex<double>> data;
+    for (auto it : ks.spl_num_kpoints()) {
+        auto& kp = *ks.get<double>(it.i);
+        int n = kp.gklo_basis_size(), bs = ctx.cyclic_block_size();
+        LAPW_valence_response::matrix_t sm(n, n, ctx.blacs_grid(), bs, bs), hm(n, n, ctx.blacs_grid(), bs, bs);
+        for (int s = 0; s < ctx.num_spins(); ++s) {
+            if (tangent)
+                tangent->apply(kp, s, hm, sm);
+            else
+                Hamiltonian_k<double>(h, kp).set_fv_h_o(s, hm, sm);
+            for (auto const* m : {&sm, &hm}) {
+                if (m->size_local())
+                    data.insert(data.end(), m->at(memory_t::host), m->at(memory_t::host) + m->size_local());
+            }
+        }
+    }
+    return data;
+}
+
+double
+matrix_error(Simulation_context const& ctx, std::vector<std::complex<double>> const& tangent,
+             std::vector<std::complex<double>> const& plus, std::vector<std::complex<double>> const& minus, double step)
+{
+    double err{0};
+    for (size_t i = 0; i < tangent.size(); ++i) {
+        auto fd   = (plus.at(i) - minus.at(i)) / (2 * step);
+        auto diff = std::abs(tangent[i] - fd) / (1 + std::abs(fd));
+        err       = std::isfinite(diff) ? std::max(err, diff) : std::numeric_limits<double>::infinity();
+    }
+    ctx.comm().allreduce<double, mpi::op_t::max>(&err, 1);
+    return err;
+}
+
 // Compare every field value to SIRIUS's ordinary orbital reconstruction, including a moving basis at fixed C.
 int
 check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
@@ -146,23 +183,6 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         }
         return v;
     };
-    auto overlap = [&](Hamiltonian0<double> const& h, bool derivative) {
-        std::vector<std::complex<double>> data;
-        for (auto it : ks.spl_num_kpoints()) {
-            auto& kp = *ks.get<double>(it.i);
-            int n = kp.gklo_basis_size(), bs = ctx.cyclic_block_size();
-            LAPW_valence_response::matrix_t sm(n, n, ctx.blacs_grid(), bs, bs);
-            if (derivative) {
-                lapw_overlap_response(kp, h.lapw_basis(), &geometry, &dr, sm);
-            } else {
-                LAPW_valence_response::matrix_t hm(n, n, ctx.blacs_grid(), bs, bs);
-                Hamiltonian_k<double>(h, kp).set_fv_h_o(0, hm, sm);
-            }
-            if (sm.size_local())
-                data.insert(data.end(), sm.at(memory_t::host), sm.at(memory_t::host) + sm.size_local());
-        }
-        return data;
-    };
     Density d(ctx, true);
     auto orbitals = [&](double t) {
         set_cell(t);
@@ -181,14 +201,15 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
             }
         }
         d.generate<double>(ks, *b, false, false, true);
-        return std::pair{values(d, d.kinetic_density()), overlap(Hamiltonian0<double>(h0.potential(), b), false)};
+        return std::pair{values(d, d.kinetic_density()), matrix_values(ks, Hamiltonian0<double>(h0.potential(), b))};
     };
-    auto base            = lapw_valence_fields(ks, basis, p);
-    auto result          = values(base.rho, base.tau);
-    auto tangent         = lapw_valence_fields(ks, basis, p, &geometry, &dr);
-    auto deriv           = values(tangent.rho, tangent.tau);
-    constexpr double h   = 4e-4;
-    auto ds              = overlap(h0, true);
+    auto base          = lapw_valence_fields(ks, basis, p);
+    auto result        = values(base.rho, base.tau);
+    auto tangent       = lapw_valence_fields(ks, basis, p, &geometry, &dr);
+    auto deriv         = values(tangent.rho, tangent.tau);
+    constexpr double h = 4e-4;
+    LAPW_matrix_response matrix_direction(h0, &geometry, &dr, {dv});
+    auto ds              = matrix_values(ks, h0, &matrix_direction);
     auto [reference, s0] = orbitals(0);
     auto [plus, sp]      = orbitals(h);
     auto [minus, sm]     = orbitals(-h);
@@ -203,15 +224,9 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         error[0] = std::max(error[0], check(result[i], reference[i]));
         error[1] = std::max(error[1], check(deriv[i], fd));
     }
-    double metric_error{0};
-    for (size_t i = 0; i < ds.size(); ++i) {
-        auto fd      = (sp[i] - sm[i]) / (2 * h);
-        auto diff    = std::abs(fd - ds[i]) / (1 + std::abs(fd));
-        metric_error = std::isfinite(diff) ? std::max(metric_error, diff) : std::numeric_limits<double>::infinity();
-    }
-    ctx.comm().allreduce<double, mpi::op_t::max>(&metric_error, 1);
-    if (metric_error > 2e-6) {
-        std::cerr << "LAPW overlap derivative error: " << metric_error << '\n';
+    auto err = matrix_error(ctx, ds, sp, sm, h);
+    if (err > 2e-6) {
+        std::cerr << "LAPW overlap/Hamiltonian derivative error: " << err << '\n';
         return 1;
     }
     ctx.comm().allreduce<double, mpi::op_t::max>(error.data(), 2);
@@ -591,12 +606,15 @@ test_lapw_xc_scf(bool collinear)
         p.generate(gs.density(), false, true);
         Hamiltonian0<double> h(p, basis);
         diagonalize<double, double>(h, ks, 1e-11, 1);
-        return ks.valence_eval_sum();
+        auto sum = ks.valence_eval_sum();
+        axpy(scale - 1, gs.potential().hartree_potential(), p.effective_potential());
+        return std::pair{sum, matrix_values(ks, Hamiltonian0<double>(p, basis))};
     };
-    constexpr double eps = 1e-4;
-    double plus          = bands(1 + eps);
-    double slope         = (plus - bands(1 - eps)) / (2 * eps);
-    double expected      = c.rho + c.magnetic + c.tau - core_term;
+    constexpr double eps  = 1e-4;
+    auto [eplus, mplus]   = bands(1 + eps);
+    auto [eminus, mminus] = bands(1 - eps);
+    double slope          = (eplus - eminus) / (2 * eps);
+    double expected       = c.rho + c.magnetic + c.tau - core_term;
     if (!std::isfinite(slope) || std::abs(slope - expected) > 1e-7) {
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
         return 1;
@@ -634,6 +652,13 @@ test_lapw_xc_scf(bool collinear)
         return 1;
     }
     Hamiltonian0<double> h0(gs.potential(), basis);
+    LAPW_matrix_response fields(h0, nullptr, nullptr, {}, &gs.potential().hartree_potential(),
+                                potential.lapw_point_xc());
+    auto err = matrix_error(ctx, matrix_values(ks, h0, &fields), mplus, mminus, eps);
+    if (err > 2e-8) {
+        std::cerr << "LAPW Hartree/XC Hamiltonian derivative error: " << err << '\n';
+        return 1;
+    }
     return check_sampling_derivative(gs.density(), centre) || check_valence_response(h0);
 }
 
