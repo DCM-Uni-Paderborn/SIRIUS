@@ -205,7 +205,7 @@ test_lapw_xc_scf(bool collinear)
     // At fixed density, occupations and radial basis the band-energy derivative is the valence XC contraction.
     auto basis = potential.create_lapw_basis();
     double core_term{0};
-    double core_response_error{0};
+    double radial_response_error{0};
     if (ctx.comm().rank() == 0) {
         auto const& rb   = basis->radial_basis(atom_index_t::global(0));
         auto const& core = *rb.point_core_;
@@ -216,7 +216,7 @@ test_lapw_xc_scf(bool collinear)
         if (collinear) {
             std::vector<double> dv = radial.values();
             auto const& vs         = rb.spherical_potential_;
-            auto tangent           = core.orbital_response(type, vs, xc, dv, xc).at(0).front();
+            auto dcore             = core.orbital_response(type, vs, xc, dv, xc);
             auto perturbed         = [&](double h) {
                 auto v = vs;
                 auto x = xc;
@@ -226,28 +226,47 @@ test_lapw_xc_scf(bool collinear)
                         f[i] *= 1 + h;
                     }
                 }
-                return lapw_point_core_t(type, v, std::move(x)).states.at(0).front();
+                return std::pair{lapw_point_core_t(type, v, std::move(x)), Radial_solver(type.zn(), v, radial)};
             };
             constexpr double h = 1e-3;
             auto p = perturbed(h), m = perturbed(-h);
             auto check = [&](double plus, double minus, double deriv) {
                 double fd = (plus - minus) / (2 * h);
                 if (!std::isfinite(fd) || !std::isfinite(deriv)) {
-                    core_response_error = std::numeric_limits<double>::infinity();
+                    radial_response_error = std::numeric_limits<double>::infinity();
                 } else {
-                    core_response_error = std::max(core_response_error, std::abs(fd - deriv) / (1 + std::abs(fd)));
+                    radial_response_error = std::max(radial_response_error, std::abs(fd - deriv) / (1 + std::abs(fd)));
                 }
             };
-            check(p.energy, m.energy, tangent.energy);
+            auto const& cp      = p.first.states.at(0).front();
+            auto const& cm      = m.first.states.at(0).front();
+            auto const& tangent = dcore.at(0).front();
+            check(cp.energy, cm.energy, tangent.energy);
             for (size_t i = 0; i < dv.size(); ++i) {
-                check(p.rho[i], m.rho[i], tangent.rho[i]);
-                check(p.tau[i], m.tau[i], tangent.tau[i]);
+                check(cp.rho[i], cm.rho[i], tangent.rho[i]);
+                check(cp.tau[i], cm.tau[i], tangent.tau[i]);
+            }
+            Radial_solver solver(type.zn(), vs, radial);
+            for (int dme : {0, 1, 2}) {
+                auto [f, df] = solver.solve_potential_response(dme, 0, -0.3, dv);
+                core.project_response(0, radial, f, df, dcore);
+                auto fp = p.second.solve(relativity_t::none, dme, 0, -0.3);
+                auto fm = m.second.solve(relativity_t::none, dme, 0, -0.3);
+                p.first.project(0, radial, fp);
+                m.first.project(0, radial, fm);
+                for (size_t i = 0; i < dv.size(); ++i) {
+                    check(fp.p[i], fm.p[i], df.p[i]);
+                    check(fp.rdudr[i], fm.rdudr[i], df.rdudr[i]);
+                }
+                for (int i = 0; i < 3; ++i) {
+                    check(fp.uderiv[i], fm.uderiv[i], df.uderiv[i]);
+                }
             }
         }
     }
-    ctx.comm().bcast(&core_response_error, 1, 0);
-    if (core_response_error > 2e-5) {
-        std::cerr << "Occupied-core response error: " << core_response_error << '\n';
+    ctx.comm().bcast(&radial_response_error, 1, 0);
+    if (radial_response_error > 2e-5) {
+        std::cerr << "Radial response error: " << radial_response_error << '\n';
         return 1;
     }
     ctx.comm().bcast(&core_term, 1, 0);

@@ -130,6 +130,22 @@ struct lapw_point_core_t
     void
     project(int l, Radial_grid<double> const& grid, radial_solver_result_t& f) const
     {
+        project_impl(l, grid, f, nullptr, nullptr);
+    }
+
+    /// Project the valence function and differentiate its orthogonality to the moving core subspace.
+    void
+    project_response(int l, Radial_grid<double> const& grid, radial_solver_result_t& f, radial_solver_result_t& df,
+                     decltype(states) const& dcore) const
+    {
+        project_impl(l, grid, f, &df, &dcore);
+    }
+
+  private:
+    void
+    project_impl(int l, Radial_grid<double> const& grid, radial_solver_result_t& f, radial_solver_result_t* df,
+                 decltype(states) const* dcore) const
+    {
         auto it = states.find(l);
         if (it == states.end()) {
             return;
@@ -156,15 +172,43 @@ struct lapw_point_core_t
                 overlap(i, j) = overlap(j, i) = p.interpolate().integrate(1);
             }
         }
-        if (la::wrap(la::lib_t::lapack).gesv(n, 1, overlap.at(memory_t::host), n, alpha.data(), n)) {
+        auto* matrix = overlap.at(memory_t::host);
+        std::vector<double> metric;
+        if (df) {
+            metric.assign(matrix, matrix + n * n);
+        }
+        if (la::wrap(la::lib_t::lapack).gesv(n, 1, matrix, n, alpha.data(), n)) {
             RTE_THROW("singular occupied core projection");
         }
-        for (int j = 0; j < n; ++j) {
-            for (int k = 0; k < nr; ++k) {
-                f.p[k] -= alpha[j] * grid[k] * w[k] * c[j].value[k];
-                f.rdudr[k] -= alpha[j] * grid[k] * (dw[k] * c[j].value[k] + w[k] * c[j].derivative[k]);
+        auto subtract = [&](radial_solver_result_t& dst, auto const& orbitals, std::vector<double> const& coeff) {
+            for (int j = 0; j < n; ++j) {
+                for (int k = 0; k < nr; ++k) {
+                    dst.p[k] -= coeff[j] * grid[k] * w[k] * orbitals[j].value[k];
+                    dst.rdudr[k] -=
+                            coeff[j] * grid[k] * (dw[k] * orbitals[j].value[k] + w[k] * orbitals[j].derivative[k]);
+                }
             }
+        };
+        subtract(f, c, alpha);
+        if (!df) {
+            return;
         }
+        auto const& dc = dcore->at(l);
+        if (dc.size() != c.size()) {
+            RTE_THROW("incompatible occupied-core response");
+        }
+        subtract(*df, dc, alpha);
+        // Differentiate <core | projected valence> = 0 to obtain the change of coefficients.
+        for (int i = 0; i < n; ++i) {
+            for (int k = 0; k < nr; ++k) {
+                p(k) = dc[i].value[k] * f.p[k] + c[i].value[k] * df->p[k];
+            }
+            alpha[i] = p.interpolate().integrate(1);
+        }
+        if (la::wrap(la::lib_t::lapack).gesv(n, 1, metric.data(), n, alpha.data(), n)) {
+            RTE_THROW("singular occupied core projection");
+        }
+        subtract(*df, c, alpha);
     }
 };
 
