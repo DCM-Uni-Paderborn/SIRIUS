@@ -4,6 +4,7 @@
  */
 
 #include "lapw_response.hpp"
+#include "mixer/anderson_stable_mixer.hpp"
 
 namespace sirius {
 
@@ -109,6 +110,140 @@ LAPW_response::potential_response(Periodic_function<double> const& dv, lapw_xc_f
     fields.rho.scalar().mt().sync(uc.spl_num_atoms());
     fields.tau.scalar().mt().sync(uc.spl_num_atoms());
     return {std::move(fields.rho), std::move(fields.tau), bands.band_energy, core_energy, bands.entropy};
+}
+
+LAPW_response::result_t
+LAPW_response::solve(Density const& density, result_t const& rhs, double tolerance, int max_iterations) const
+{
+    auto& ctx      = ks_.ctx();
+    auto const& uc = ctx.unit_cell();
+    if (!(tolerance > 0) || !std::isfinite(tolerance) || max_iterations < 1 || &density.ctx() != &ctx ||
+        &rhs.rho.ctx() != &ctx || &rhs.tau.ctx() != &ctx)
+        RTE_THROW("Invalid LAPW response solver inputs");
+    using vec = std::vector<double>;
+    // Mix owned MT samples and the actual real-space FFT slabs. Rebuild the reciprocal
+    // coefficients from the mixed samples before passing them to Poisson and XC.
+    auto visit = [&](auto& rho, auto& tau, auto op) {
+        for (int s = 0; s < ctx.num_spins(); ++s)
+            for (int part = 0; part < 2; ++part) {
+                auto& field = part ? tau.component(s) : rho.component(s);
+                op(field.rg().values(), 2 * s + part, true);
+                for (auto it : uc.spl_num_atoms())
+                    op(field.mt()[it.i], 2 * s + part, false);
+            }
+    };
+    auto pack = [&](auto const& f) {
+        vec data;
+        visit(f.rho, f.tau, [&](auto const& block, int, bool) {
+            if (block.size())
+                data.insert(data.end(), block.at(memory_t::host), block.at(memory_t::host) + block.size());
+        });
+        return data;
+    };
+    Field4D xr(ctx, lmax_t(ctx.lmax_rho())), xt(ctx, lmax_t(ctx.lmax_rho()));
+    auto b = pack(rhs), x = b;
+    std::array<size_t, 4> end{}, fft_end{};
+    size_t off{0};
+    visit(xr, xt, [&](auto const& block, int slot, bool fft) {
+        off += block.size();
+        end[slot] = off;
+        if (fft)
+            fft_end[slot] = off;
+    });
+    int nslots        = 2 * ctx.num_spins();
+    double fft_weight = double(ctx.comm_fft().size()) / ctx.comm().size();
+    mixer::FunctionProperties<vec> operations(
+            [&](vec const& a, vec const& b) {
+                double sum{0};
+                size_t i{0};
+                for (int s = 0; s < nslots; ++s) {
+                    for (; i < fft_end[s]; ++i)
+                        sum += fft_weight * a[i] * b[i];
+                    for (; i < end[s]; ++i)
+                        sum += a[i] * b[i];
+                }
+                ctx.comm().allreduce(&sum, 1);
+                return sum;
+            },
+            [](double w, vec& a) {
+                for (auto& x : a)
+                    x *= w;
+            },
+            [](vec const& a, vec& b) { b = a; },
+            [](double w, vec const& a, vec& b) {
+                for (size_t i = 0; i < a.size(); ++i)
+                    b[i] += w * a[i];
+            },
+            [](double c, double s, vec& a, vec& b) {
+                for (size_t i = 0; i < a.size(); ++i) {
+                    double u = a[i], v = b[i];
+                    a[i] = c * u + s * v;
+                    b[i] = c * v - s * u;
+                }
+            });
+    mixer::Anderson_stable<vec> mixer(8, 0.5);
+    mixer.initialize_function<0>(operations, x, x.size());
+    double residual{0};
+    for (int it = 1; it <= max_iterations; ++it) {
+        off = 0;
+        visit(xr, xt, [&](auto& block, int, bool) {
+            if (block.size())
+                std::copy_n(x.data() + off, block.size(), block.at(memory_t::host));
+            off += block.size();
+        });
+        for (auto* f : {&xr, &xt}) {
+            f->fft_transform(-1);
+            for (int s = 0; s < ctx.num_spins(); ++s)
+                f->component(s).mt().sync(uc.spl_num_atoms());
+        }
+        auto dv = h_.potential().hartree_response(xr.scalar());
+        auto xc = h_.potential().lapw_xc_response(density, &xr, &xt);
+        auto y  = potential_response(*dv, xc);
+        for (int s = 0; s < ctx.num_spins(); ++s) {
+            axpy(1., rhs.rho.component(s), y.rho.component(s));
+            axpy(1., rhs.tau.component(s), y.tau.component(s));
+        }
+        auto next = pack(y);
+        std::array<double, 8> norms{};
+        size_t i{0};
+        for (int s = 0; s < nslots; ++s) {
+            for (; i < end[s]; ++i) {
+                double diff = std::abs(next[i] - x[i]);
+                norms[2 * s] =
+                        std::isfinite(diff) ? std::max(norms[2 * s], diff) : std::numeric_limits<double>::infinity();
+                norms[2 * s + 1] = std::max({norms[2 * s + 1], std::abs(next[i]), std::abs(x[i]), std::abs(b[i])});
+            }
+        }
+        ctx.comm().allreduce<double, mpi::op_t::max>(norms.data(), 2 * nslots);
+        residual = 0.;
+        for (int s = 0; s < nslots; ++s) {
+            if (!std::isfinite(norms[2 * s]) || !std::isfinite(norms[2 * s + 1]))
+                RTE_THROW("Nonfinite LAPW response residual");
+            residual = std::max(residual, norms[2 * s] / std::max(norms[2 * s + 1], 1e-12));
+        }
+        if (residual <= tolerance) {
+            y.band_energy += rhs.band_energy;
+            y.core_energy += rhs.core_energy;
+            y.entropy += rhs.entropy;
+            y.iterations = it;
+            y.residual   = residual;
+            return y;
+        }
+        mixer.set_input<0>(next);
+        mixer.mix(0);
+        mixer.get_output<0>(x);
+    }
+    throw std::runtime_error(fmt::format("LAPW SCF response did not converge. Relative residual: {}", residual));
+}
+
+LAPW_response::result_t
+LAPW_response::geometry_response(Density const& density, xc_geometry_direction_t const& direction, double tolerance,
+                                 int max_iterations) const
+{
+    auto dv  = h_.potential().hartree_geometry_response(density.rho(), direction);
+    auto xc  = h_.potential().lapw_xc_response(density, nullptr, nullptr, &direction);
+    auto rhs = potential_response(*dv, xc, &direction);
+    return solve(density, rhs, tolerance, max_iterations);
 }
 
 } // namespace sirius

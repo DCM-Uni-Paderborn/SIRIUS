@@ -25,6 +25,8 @@ class LAPW_response
     {
         Field4D rho, tau;
         double band_energy, core_energy, entropy;
+        int iterations{0};
+        double residual{0};
     };
 
     LAPW_response(Hamiltonian0<double> const& h, K_point_set& ks);
@@ -33,6 +35,14 @@ class LAPW_response
     result_t
     potential_response(Periodic_function<double> const& dv, lapw_xc_field_adjoint_t const& dxc,
                        xc_geometry_direction_t const* geometry = nullptr) const;
+    /// Solve (I-J) x = rhs with J the full Hartree/XC/orbital SCF derivative at fixed geometry.
+    result_t
+    solve(Density const& density, result_t const& rhs, double tolerance, int max_iterations) const;
+
+    /// Self-consistent response to independent Cartesian atom and lattice-column changes.
+    result_t
+    geometry_response(Density const& density, xc_geometry_direction_t const& direction, double tolerance,
+                      int max_iterations) const;
 };
 
 } // namespace sirius

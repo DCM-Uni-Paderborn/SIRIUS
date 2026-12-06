@@ -131,9 +131,10 @@ matrix_values(K_point_set& ks, Hamiltonian0<double> const& h, LAPW_matrix_respon
     return data;
 }
 
+template <class T>
 double
-matrix_error(Simulation_context const& ctx, std::vector<std::complex<double>> const& tangent,
-             std::vector<std::complex<double>> const& plus, std::vector<std::complex<double>> const& minus, double step)
+derivative_error(Simulation_context const& ctx, std::vector<T> const& tangent, std::vector<T> const& plus,
+                 std::vector<T> const& minus, double step)
 {
     double err{0};
     for (size_t i = 0; i < tangent.size(); ++i) {
@@ -231,7 +232,7 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         error[0] = std::max(error[0], check(result[i], reference[i]));
         error[1] = std::max(error[1], check(deriv[i], fd));
     }
-    auto err = matrix_error(ctx, ds, sp, sm, h);
+    auto err = derivative_error(ctx, ds, sp, sm, h);
     if (err > 2e-6) {
         std::cerr << "LAPW overlap/Hamiltonian derivative error: " << err << '\n';
         return 1;
@@ -671,8 +672,8 @@ test_lapw_xc_scf(bool collinear)
     auto joint            = flatten(
             potential.lapw_xc_response(gs.density(), &gs.density(), &gs.density().kinetic_density(), &direction));
     Density perturbed(ctx, true);
-    auto pos   = cell.atom(0).position();
-    auto xc_at = [&](double h) {
+    auto pos       = cell.atom(0).position();
+    auto move_atom = [&](double h) {
         auto shifted = pos + cell.get_fractional_coordinates(r3::vector<double>{h, 0, 0});
         cell.atom(0).set_position(shifted);
         auto q                = std::make_shared<xc_point_set_t>(ctx);
@@ -689,6 +690,9 @@ test_lapw_xc_scf(bool collinear)
             q->coordinates[j][0] = reference_points[j][0] + h * x_velocity(j);
             q->energy_weights[j] = reference_weights[j] * (1 + 0.12 * h);
         }
+    };
+    auto xc_at = [&](double h) {
+        move_atom(h);
         Potential p(ctx);
         p.xc(gs.density());
         double e = p.energy_exc(gs.density());
@@ -703,7 +707,7 @@ test_lapw_xc_scf(bool collinear)
     auto [forward, xplus]   = xc_at(eps);
     auto [backward, xminus] = xc_at(-eps);
     double fd               = (forward - backward) / (2 * eps);
-    auto hv_error           = matrix_error(ctx, joint, xplus, xminus, eps);
+    auto hv_error           = derivative_error(ctx, joint, xplus, xminus, eps);
     if (hv_error > 2e-6) {
         std::cerr << "LAPW joint XC Hessian / moving quadrature error: " << hv_error << '\n';
         return 1;
@@ -717,7 +721,7 @@ test_lapw_xc_scf(bool collinear)
     Hamiltonian0<double> h0(gs.potential(), basis);
     LAPW_matrix_response fields(h0, nullptr, nullptr, {}, &gs.potential().hartree_potential(),
                                 potential.lapw_point_xc());
-    auto err = matrix_error(ctx, matrix_values(ks, h0, &fields), mplus, mminus, eps);
+    auto err = derivative_error(ctx, matrix_values(ks, h0, &fields), mplus, mminus, eps);
     if (err > 2e-8) {
         std::cerr << "LAPW Hartree/XC Hamiltonian derivative error: " << err << '\n';
         return 1;
@@ -754,15 +758,36 @@ test_lapw_xc_scf(bool collinear)
     };
     auto tangent = step(0, true);
     auto high = step(eps, false), low = step(-eps, false);
-    double orbital_error{0};
-    for (size_t i = 0; i < tangent.size(); ++i) {
-        auto fd       = (high.at(i) - low.at(i)) / (2 * eps);
-        double e      = std::abs(tangent[i] - fd) / (1 + std::abs(fd));
-        orbital_error = std::isfinite(e) ? std::max(e, orbital_error) : std::numeric_limits<double>::infinity();
-    }
-    ctx.comm().allreduce<double, mpi::op_t::max>(&orbital_error, 1);
+    double orbital_error = derivative_error(ctx, tangent, high, low, eps);
     if (orbital_error > 2e-5) {
         std::cerr << "LAPW orbital field/energy response error: " << orbital_error << '\n';
+        return 1;
+    }
+    strength = 1;
+    diagonalize<double, double>(h0, ks, 1e-11, 1);
+    ks.find_band_occupancies<double>();
+    LAPW_response solver(h0, ks);
+    auto sc    = solver.geometry_response(gs.density(), direction, 1e-7, 64);
+    auto deriv = field_values(sc.rho, sc.tau);
+    deriv.insert(deriv.end(), {sc.band_energy, sc.core_energy, sc.entropy});
+    auto independent_scf = [&](double t) {
+        move_atom(t);
+        ctx.update();
+        ks.update();
+        DFT_ground_state displaced(ks);
+        displaced.initial_state();
+        if (!displaced.find(1e-11, 1e-12, 1e-11, 140, false).at("converged").get<bool>()) {
+            RTE_THROW("Displaced LAPW reference calculation did not converge");
+        }
+        auto const& d = displaced.density();
+        auto v        = field_values(d, d.kinetic_density());
+        v.insert(v.end(), {ks.valence_eval_sum(), d.core_eval_sum(), ks.entropy_sum()});
+        return v;
+    };
+    auto plus = independent_scf(eps), minus = independent_scf(-eps);
+    double sc_error = derivative_error(ctx, deriv, plus, minus, eps);
+    if (sc_error > 2e-5) {
+        std::cerr << "Self-consistent geometry derivative error: " << sc_error << '\n';
         return 1;
     }
     return 0;
