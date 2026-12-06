@@ -476,6 +476,29 @@ test_lapw_xc_scf(bool collinear)
         }
         c.comm().allreduce(&out.atoms[0][0], 1);
     };
+    ctx.cb().external_xc_quadrature_direction_ = [&](auto const&, auto const&, auto const& dir, auto& out) {
+        double u = dir.atoms[0][0];
+        for (size_t j = 0; j < reference_points.size(); ++j) {
+            out.coordinates[j][0] = u * x_velocity(j);
+            out.energy_weights[j] = u * 0.12 * reference_weights[j];
+        }
+        for (auto& c : out.block_centres)
+            c[0] = u;
+    };
+    ctx.cb().external_xc_response_ = [&](auto const&, auto const& in, auto const& dir, auto& out) {
+        for (int s = 0; s < in.num_spins; ++s)
+            for (int p = 0; p < in.num_points; ++p) {
+                int i       = p + s * in.num_points;
+                double w    = 0.1 * strength * in.points->energy_weights[p];
+                double dw   = dir.geometry ? 0.1 * strength * dir.geometry->energy_weights[p] : 0;
+                out.vrho[i] = -(0.1 + 0.05 * s) * (w * dir.rho[i] + dw * in.rho[i]);
+                out.vtau[i] = (0.03 + 0.01 * s) * (w * dir.tau[i] + dw * in.tau[i]);
+                for (int x = 0; x < 3; ++x) {
+                    int j            = p + in.num_points * (x + 3 * s);
+                    out.vgradient[j] = 0.002 * (w * dir.gradient[j] + dw * in.gradient[j]);
+                }
+            }
+    };
     ctx.initialize();
     K_point_set ks(ctx);
     ks.add_kpoint({0.07, -0.03, 0.02}, 1);
@@ -628,8 +651,28 @@ test_lapw_xc_scf(bool collinear)
     }
     strength         = 1;
     auto explicit_xc = potential.external_xc_geometry(gs.density());
-    auto pos         = cell.atom(0).position();
-    auto xc_at       = [&](double h) {
+    auto flatten     = [&](lapw_xc_field_adjoint_t const& x) {
+        std::vector<std::complex<double>> v;
+        for (auto const* f : {&x.rho, &x.tau})
+            for (auto const& spin : *f)
+                for (auto z : spin.f_pw_local())
+                    v.push_back(z);
+        for (auto it : cell.spl_num_atoms())
+            for (int part = 0; part < 2; ++part) {
+                auto const& core = x.core[it.i][part];
+                v.insert(v.end(), core.begin(), core.end());
+                for (auto const& mt : x.local[it.i][part])
+                    v.insert(v.end(), mt.at(memory_t::host), mt.at(memory_t::host) + mt.size());
+            }
+        return v;
+    };
+    xc_geometry_direction_t direction(1);
+    direction.atoms[0][0] = 1;
+    auto joint            = flatten(
+            potential.lapw_xc_response(gs.density(), &gs.density(), &gs.density().kinetic_density(), &direction));
+    Density perturbed(ctx, true);
+    auto pos   = cell.atom(0).position();
+    auto xc_at = [&](double h) {
         auto shifted = pos + cell.get_fractional_coordinates(r3::vector<double>{h, 0, 0});
         cell.atom(0).set_position(shifted);
         auto q                = std::make_shared<xc_point_set_t>(ctx);
@@ -648,10 +691,23 @@ test_lapw_xc_scf(bool collinear)
         }
         Potential p(ctx);
         p.xc(gs.density());
-        return p.energy_exc(gs.density());
+        double e = p.energy_exc(gs.density());
+        copy(gs.density(), perturbed);
+        for (int s = 0; s < ctx.num_spins(); ++s) {
+            perturbed.component(s) *= 1 + h;
+            perturbed.kinetic_density().component(s) *= 1 + h;
+        }
+        p.xc(perturbed);
+        return std::pair{e, flatten(*p.lapw_point_xc())};
     };
-    double forward = xc_at(eps);
-    double fd      = (forward - xc_at(-eps)) / (2 * eps);
+    auto [forward, xplus]   = xc_at(eps);
+    auto [backward, xminus] = xc_at(-eps);
+    double fd               = (forward - backward) / (2 * eps);
+    auto hv_error           = matrix_error(ctx, joint, xplus, xminus, eps);
+    if (hv_error > 2e-6) {
+        std::cerr << "LAPW joint XC Hessian / moving quadrature error: " << hv_error << '\n';
+        return 1;
+    }
     cell.atom(0).set_position(pos);
     ctx.cb().external_xc_points_ = points;
     if (!std::isfinite(fd) || std::abs(fd - explicit_xc.atoms[0][0]) > 1e-6) {

@@ -322,6 +322,11 @@ class Potential : public Field4D
     xc_geometry_derivatives_t
     external_xc_geometry(Density const& density__) const;
 
+    /// Directional derivative of the point-XC potentials, including a moving sampling transpose.
+    lapw_xc_field_adjoint_t
+    lapw_xc_response(Density const& density, Field4D const* drho, Field4D const* dtau,
+                     xc_geometry_direction_t const* direction = nullptr) const;
+
     /// Constructor
     Potential(Simulation_context& ctx__);
 
