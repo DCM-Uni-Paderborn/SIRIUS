@@ -5,6 +5,7 @@
 
 #include <sirius.hpp>
 #include "density/lapw_xc_field_map.hpp"
+#include "density/lapw_valence_fields.hpp"
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/diagonalize.hpp"
 #include "hamiltonian/lapw_valence_response.hpp"
@@ -85,6 +86,109 @@ check_sampling_derivative(Density const& density, std::array<double, 3> centre)
     return failed;
 }
 
+// Compare every field value to SIRIUS's ordinary orbital reconstruction, including a moving basis at fixed C.
+int
+check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
+                     std::vector<mdarray<std::complex<double>, 3>> const& p,
+                     std::vector<LAPW_valence_response::matrix_t>& z)
+{
+    auto& ctx         = ks.ctx();
+    auto& uc          = ctx.unit_cell();
+    auto const& basis = h0.lapw_basis();
+    auto const& rb    = basis.radial_basis(atom_index_t::global(0));
+    auto const& type  = uc.atom(0).type();
+    auto const& xc    = h0.potential().lapw_point_xc()->core;
+    auto dv           = type.radial_grid().values();
+    std::vector<lapw_radial_basis_t::radial_response_t> dr;
+    dr.emplace_back(type);
+    if (ctx.comm().rank() == 0) {
+        auto zero = xc[0];
+        for (auto& f : zero)
+            std::fill(f.begin(), f.end(), 0);
+        auto dcore = rb.point_core_->orbital_response(type, rb.spherical_potential_, xc[0], dv, zero);
+        dr[0]      = rb.potential_response(dv, dcore);
+    }
+    for (auto data : {std::pair{dr[0].radial.at(memory_t::host), dr[0].radial.size()},
+                      std::pair{dr[0].surface.at(memory_t::host), dr[0].surface.size()}}) {
+        ctx.comm().bcast(data.first, data.second, 0);
+    }
+    xc_geometry_direction_t geometry(1);
+    geometry.atoms[0] = {0.27, -0.13, 0.19};
+    geometry.lattice  = {0.46, -0.11, 0, 0.21, 0.17, 0, 0, 0.04, -0.22};
+    auto a0           = uc.lattice_vectors();
+    auto x0           = uc.get_cartesian_coordinates(uc.atom(0).position());
+    auto set_cell     = [&](double t) {
+        auto a = a0;
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                a(i, j) += t * geometry.lattice[i + 3 * j];
+        uc.set_lattice_vectors(a);
+        auto x = x0;
+        for (int i = 0; i < 3; ++i)
+            x[i] += t * geometry.atoms[0][i];
+        uc.atom(0).set_position(uc.get_fractional_coordinates(x));
+        ks.update();
+    };
+    auto values = [&](Field4D const& rho, Field4D const& tau) {
+        std::vector<double> v;
+        for (auto const* f : {&rho, &tau}) {
+            for (int s = 0; s < ctx.num_spins(); ++s) {
+                auto const& part = f->component(s);
+                for (int ir = 0; ir < ctx.spfft<double>().local_slice_size(); ++ir)
+                    v.push_back(part.rg().value(ir));
+                for (auto it : uc.spl_num_atoms()) {
+                    auto const& mt = part.mt()[it.i];
+                    v.insert(v.end(), mt.at(memory_t::host), mt.at(memory_t::host) + mt.size());
+                }
+            }
+        }
+        return v;
+    };
+    Density d(ctx, true);
+    auto orbitals = [&](double t) {
+        set_cell(t);
+        auto v = rb.spherical_potential_;
+        for (size_t ir = 0; ir < v.size(); ++ir)
+            v[ir] += t * dv[ir];
+        LAPW_radial_basis b(uc, relativity_t::none, {std::move(v)}, xc);
+        size_t k{0};
+        for (auto it : ks.spl_num_kpoints()) {
+            auto& kp   = *ks.get<double>(it.i);
+            auto& slab = kp.fv_eigen_vectors_slab();
+            for (int s = 0; s < ctx.num_spins(); ++s) {
+                remap_lapw_evec_to_slab(kp.gkvec().num_gvec(), uc.mt_lo_basis_size(), ctx.num_fv_states(), z[k++], slab,
+                                        kp.comm());
+                kp.generate_lapw_wave_functions(slab, kp.spinor_wave_functions(), s, b);
+            }
+        }
+        d.generate<double>(ks, b, false, false, true);
+        return values(d, d.kinetic_density());
+    };
+    auto base          = lapw_valence_fields(ks, basis, p);
+    auto result        = values(base.rho, base.tau);
+    auto tangent       = lapw_valence_fields(ks, basis, p, &geometry, &dr);
+    auto deriv         = values(tangent.rho, tangent.tau);
+    constexpr double h = 4e-4;
+    auto reference = orbitals(0), plus = orbitals(h), minus = orbitals(-h);
+    set_cell(0);
+    std::array<double, 2> error{};
+    for (size_t i = 0; i < result.size(); ++i) {
+        double fd  = (plus[i] - minus[i]) / (2 * h);
+        auto check = [](double computed, double expected) {
+            double e = std::abs(computed - expected) / (1 + std::abs(expected));
+            return std::isfinite(e) ? e : std::numeric_limits<double>::infinity();
+        };
+        error[0] = std::max(error[0], check(result[i], reference[i]));
+        error[1] = std::max(error[1], check(deriv[i], fd));
+    }
+    ctx.comm().allreduce<double, mpi::op_t::max>(error.data(), 2);
+    if (error[0] > 2e-8 || error[1] > 2e-5) {
+        std::cerr << "LAPW valence field and basis derivative errors: " << error[0] << ", " << error[1] << '\n';
+        return 1;
+    }
+    return 0;
+}
+
 int
 check_valence_response(Hamiltonian0<double> const& h0)
 {
@@ -103,7 +207,10 @@ check_valence_response(Hamiltonian0<double> const& h0)
             }
         }
     };
+    std::vector<LAPW_valence_response::matrix_t> eigenvectors;
     auto sample = [&](double step) {
+        if (step == 0)
+            eigenvectors.clear();
         using matrix_t = LAPW_valence_response::matrix_t;
         std::vector<mdarray<std::complex<double>, 2>> vectors;
         for (auto it : ks.spl_num_kpoints()) {
@@ -128,6 +235,10 @@ check_valence_response(Hamiltonian0<double> const& h0)
                     RTE_THROW("Failed to diagonalize perturbed LAPW Hamiltonian");
                 }
                 vectors.push_back(c.get_full_matrix());
+                if (step == 0) {
+                    eigenvectors.push_back(std::move(c));
+                    c = matrix();
+                }
                 for (int b = 0; b < ctx.num_bands(); ++b) {
                     kp.band_energy(b, spin, e[b]);
                 }
@@ -141,8 +252,8 @@ check_valence_response(Hamiltonian0<double> const& h0)
             auto const& kp = *ks.get<double>(it.i);
             for (int spin = 0; spin < ctx.num_spins(); ++spin) {
                 auto const& c = vectors[k++];
-                for (size_t j = 0; j < c.size(0); ++j) {
-                    for (size_t i = 0; i < c.size(0); ++i) {
+                for (int j = 0; j < static_cast<int>(c.size(0)); ++j) {
+                    for (int i = 0; i < static_cast<int>(c.size(0)); ++i) {
                         std::complex<double> p{0};
                         for (int b = 0; b < ctx.num_bands(); ++b) {
                             p += c(i, b) * kp.band_occupancy(b, spin) * std::conj(c(j, b));
@@ -156,7 +267,9 @@ check_valence_response(Hamiltonian0<double> const& h0)
     };
     auto reference = std::get<0>(sample(0));
     LAPW_valence_response valence(h0, ks);
-    auto base          = valence.density_matrices();
+    auto base = valence.density_matrices();
+    if (check_valence_fields(ks, h0, base, eigenvectors))
+        return 1;
     auto response      = valence.apply(direction);
     constexpr double h = 1e-5;
     auto [p1, e1, s1]  = sample(h);

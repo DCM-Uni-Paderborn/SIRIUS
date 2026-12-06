@@ -33,6 +33,7 @@ set(_SOURCES
   "hamiltonian/non_local_operator.cpp"
   "density/density.cpp"
   "density/kinetic_density.cpp"
+  "density/lapw_valence_fields.cpp"
   "density/augmentation_operator.cpp"
   "density/occupation_matrix.cpp"
   "dft/dft_ground_state.cpp"
