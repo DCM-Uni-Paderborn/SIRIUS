@@ -115,8 +115,9 @@ test_lapw_xc_scf(bool collinear)
     type.free_atom_density(rho);
     type.set_free_atom_radial_grid(std::move(grid));
     for (int l = 0; l <= 3; ++l) {
-        type.add_aw_descriptor(l + 1, l, -0.3, 0, 0);
-        type.add_aw_descriptor(l + 1, l, -0.3, 1, 0);
+        int auto_enu = collinear && l == 2 ? 1 : 0;
+        type.add_aw_descriptor(l + 1, l, -0.3, 0, auto_enu);
+        type.add_aw_descriptor(l + 1, l, -0.3, 1, auto_enu);
     }
     type.add_lo_descriptor(0, 1, 0, -0.7, 0, 0);
     type.add_lo_descriptor(0, 1, 0, -0.7, 1, 0);
@@ -228,8 +229,8 @@ test_lapw_xc_scf(bool collinear)
                 }
                 auto rb1         = std::make_unique<lapw_radial_basis_t>(type, relativity_t::none, v);
                 rb1->point_core_ = std::make_unique<lapw_point_core_t>(type, v, std::move(x));
-                if (rb1->generate_lo_radial_functions()) {
-                    RTE_THROW("Failed to generate perturbed local orbitals");
+                if (rb1->find_enu() || rb1->generate_radial_functions()) {
+                    RTE_THROW("Failed to generate perturbed radial basis");
                 }
                 return std::pair{std::move(rb1), Radial_solver(type.zn(), v, radial)};
             };
@@ -267,12 +268,46 @@ test_lapw_xc_scf(bool collinear)
                     check(fp.uderiv[i], fm.uderiv[i], df.uderiv[i]);
                 }
             }
-            auto dlo = rb.local_orbital_response(0, dv, dcore);
-            auto ilo = type.indexr().index_of(rf_lo_index(0));
-            for (int q = 0; q < 2; ++q) {
-                for (int i = 0; i < radial.num_points(); ++i) {
-                    check(p.first->radial_functions_(i, ilo, q), m.first->radial_functions_(i, ilo, q), dlo(i, q));
-                }
+            auto dr = rb.potential_response(dv, dcore);
+            for (size_t j = 0; j < dr.radial.size(); ++j) {
+                check(p.first->radial_functions_[j], m.first->radial_functions_[j], dr.radial[j]);
+            }
+            for (size_t j = 0; j < dr.surface.size(); ++j) {
+                check(p.first->surface_derivatives_[j], m.first->surface_derivatives_[j], dr.surface[j]);
+            }
+
+            // Recompute the same three plane waves at displaced atoms in a strained cell.
+            int miller[] = {0, 0, 0, 1, 0, -1, 0, -1, 1};
+            r3::vector<double> k{0.07, -0.03, 0.02}, dx{0.24, -0.17, 0.32};
+            r3::matrix<double> strain;
+            strain(0, 0) = 0.13;
+            strain(0, 1) = strain(1, 0) = -0.23;
+            auto L                      = cell.lattice_vectors();
+            auto pos = cell.atom(0).position(), x = cell.get_cartesian_coordinates(pos);
+            auto gvec = [&] {
+                return fft::Gvec(k, cell.reciprocal_lattice_vectors(), 3, miller, mpi::Communicator::self(), false);
+            };
+            auto g = gvec();
+            Matching_coefficients match(cell, g);
+            auto matrix = [&] { return mdarray<std::complex<double>, 2>({3, type.mt_aw_basis_size()}); };
+            auto geom = matrix(), pot = matrix();
+            match.generate_geometry_response<true>(cell.atom(0), dx, strain, geom, rb);
+            match.generate_potential_response<true>(cell.atom(0), dr, pot, rb);
+            auto shifted = [&](double step, auto const& basis) {
+                cell.set_lattice_vectors(L + dot(strain, L) * step);
+                cell.atom(0).set_position(cell.get_fractional_coordinates(x + dx * step));
+                auto gv = gvec();
+                auto a  = matrix();
+                Matching_coefficients(cell, gv).generate<true>(cell.atom(0), a, basis);
+                return a;
+            };
+            auto ap = shifted(h, *p.first), am = shifted(-h, *m.first);
+            cell.set_lattice_vectors(L);
+            cell.atom(0).set_position(pos);
+            for (size_t j = 0; j < pot.size(); ++j) {
+                auto deriv = geom[j] + pot[j];
+                check(ap[j].real(), am[j].real(), deriv.real());
+                check(ap[j].imag(), am[j].imag(), deriv.imag());
             }
         }
     }
