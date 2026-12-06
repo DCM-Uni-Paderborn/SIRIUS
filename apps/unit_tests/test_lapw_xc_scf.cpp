@@ -7,6 +7,7 @@
 #include "density/lapw_xc_field_map.hpp"
 #include "density/lapw_valence_fields.hpp"
 #include "dft/dft_ground_state.hpp"
+#include "dft/lapw_response.hpp"
 #include "hamiltonian/diagonalize.hpp"
 #include "hamiltonian/lapw_valence_response.hpp"
 #include "hamiltonian/lapw_matrix_response.hpp"
@@ -85,6 +86,26 @@ check_sampling_derivative(Density const& density, std::array<double, 3> centre)
     }
     ctx.comm().allreduce(&failed, 1);
     return failed;
+}
+
+std::vector<double>
+field_values(Field4D const& rho, Field4D const& tau)
+{
+    auto& ctx      = rho.ctx();
+    auto const& uc = ctx.unit_cell();
+    std::vector<double> v;
+    for (auto const* f : {&rho, &tau}) {
+        for (int s = 0; s < ctx.num_spins(); ++s) {
+            auto const& part = f->component(s);
+            for (int ir = 0; ir < ctx.spfft<double>().local_slice_size(); ++ir)
+                v.push_back(part.rg().value(ir));
+            for (auto it : uc.spl_num_atoms()) {
+                auto const& mt = part.mt()[it.i];
+                v.insert(v.end(), mt.at(memory_t::host), mt.at(memory_t::host) + mt.size());
+            }
+        }
+    }
+    return v;
 }
 
 std::vector<std::complex<double>>
@@ -168,21 +189,6 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         ctx.update();
         ks.update();
     };
-    auto values = [&](Field4D const& rho, Field4D const& tau) {
-        std::vector<double> v;
-        for (auto const* f : {&rho, &tau}) {
-            for (int s = 0; s < ctx.num_spins(); ++s) {
-                auto const& part = f->component(s);
-                for (int ir = 0; ir < ctx.spfft<double>().local_slice_size(); ++ir)
-                    v.push_back(part.rg().value(ir));
-                for (auto it : uc.spl_num_atoms()) {
-                    auto const& mt = part.mt()[it.i];
-                    v.insert(v.end(), mt.at(memory_t::host), mt.at(memory_t::host) + mt.size());
-                }
-            }
-        }
-        return v;
-    };
     Density d(ctx, true);
     auto orbitals = [&](double t) {
         set_cell(t);
@@ -201,12 +207,13 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
             }
         }
         d.generate<double>(ks, *b, false, false, true);
-        return std::pair{values(d, d.kinetic_density()), matrix_values(ks, Hamiltonian0<double>(h0.potential(), b))};
+        return std::pair{field_values(d, d.kinetic_density()),
+                         matrix_values(ks, Hamiltonian0<double>(h0.potential(), b))};
     };
     auto base          = lapw_valence_fields(ks, basis, p);
-    auto result        = values(base.rho, base.tau);
+    auto result        = field_values(base.rho, base.tau);
     auto tangent       = lapw_valence_fields(ks, basis, p, &geometry, &dr);
-    auto deriv         = values(tangent.rho, tangent.tau);
+    auto deriv         = field_values(tangent.rho, tangent.tau);
     constexpr double h = 4e-4;
     LAPW_matrix_response matrix_direction(h0, &geometry, &dr, {dv});
     auto ds              = matrix_values(ks, h0, &matrix_direction);
@@ -659,7 +666,50 @@ test_lapw_xc_scf(bool collinear)
         std::cerr << "LAPW Hartree/XC Hamiltonian derivative error: " << err << '\n';
         return 1;
     }
-    return check_sampling_derivative(gs.density(), centre) || check_valence_response(h0);
+    if (check_sampling_derivative(gs.density(), centre) || check_valence_response(h0))
+        return 1;
+
+    // Change the potential at fixed SCF input, then rebuild the core, radial basis,
+    // wave functions and occupations as in a normal density update.
+    auto step = [&](double t, bool analytic) {
+        strength = 1 + t;
+        Potential p(ctx);
+        p.generate(gs.density(), false, true);
+        auto const& dv = gs.potential().hartree_potential();
+        axpy(t, dv, p.effective_potential());
+        p.effective_potential().mt().sync(cell.spl_num_atoms());
+        auto b = p.create_lapw_basis();
+        Hamiltonian0<double> h(p, b);
+        diagonalize<double, double>(h, ks, 1e-11, 1);
+        ks.find_band_occupancies<double>();
+        if (analytic) {
+            LAPW_response solver(h, ks);
+            auto result = solver.potential_response(dv, *p.lapw_point_xc());
+            auto values = field_values(result.rho, result.tau);
+            values.insert(values.end(), {result.band_energy, result.core_energy, result.entropy});
+            return values;
+        }
+        Density d(ctx, true);
+        d.generate_core_charge_density(p.get_spherical_potential(), b.get());
+        d.generate<double>(ks, *b, false, true, true);
+        auto values = field_values(d, d.kinetic_density());
+        values.insert(values.end(), {ks.valence_eval_sum(), d.core_eval_sum(), ks.entropy_sum()});
+        return values;
+    };
+    auto tangent = step(0, true);
+    auto high = step(eps, false), low = step(-eps, false);
+    double orbital_error{0};
+    for (size_t i = 0; i < tangent.size(); ++i) {
+        auto fd       = (high.at(i) - low.at(i)) / (2 * eps);
+        double e      = std::abs(tangent[i] - fd) / (1 + std::abs(fd));
+        orbital_error = std::isfinite(e) ? std::max(e, orbital_error) : std::numeric_limits<double>::infinity();
+    }
+    ctx.comm().allreduce<double, mpi::op_t::max>(&orbital_error, 1);
+    if (orbital_error > 2e-5) {
+        std::cerr << "LAPW orbital field/energy response error: " << orbital_error << '\n';
+        return 1;
+    }
+    return 0;
 }
 
 int

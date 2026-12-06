@@ -33,6 +33,7 @@ core_radial_problem(Atom_type const& type, std::vector<double> const& vs)
 struct lapw_point_core_t
 {
     std::map<int, std::vector<radial_core_state_t>> states;
+    std::map<int, std::vector<double>> occupations;
     std::vector<double> rho, tau, energies;
     double leakage{0}, eigenvalue_sum{0};
 
@@ -83,6 +84,7 @@ struct lapw_point_core_t
                 for (int ir = 0; ir < type.num_mt_points(); ++ir) {
                     tau[ir] += occupation * state.tau[ir];
                 }
+                occupations[l].push_back(occupation);
                 states[l].push_back(std::move(state));
             }
         }

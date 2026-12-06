@@ -38,6 +38,7 @@ set(_SOURCES
   "density/augmentation_operator.cpp"
   "density/occupation_matrix.cpp"
   "dft/dft_ground_state.cpp"
+  "dft/lapw_response.cpp"
   "dft/energy.cpp"
   "dft/smearing.cpp"
   "beta_projectors/beta_projectors_base.cpp"
