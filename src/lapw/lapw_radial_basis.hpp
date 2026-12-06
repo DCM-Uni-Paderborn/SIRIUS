@@ -352,6 +352,78 @@ struct lapw_radial_basis_t
         return ierr;
     }
 
+    using lo_surface_matrix_t = std::array<std::array<double, 3>, 3>;
+
+    static int
+    solve_lo_matching(lo_surface_matrix_t surface, int n, double* rhs)
+    {
+        return la::wrap(la::lib_t::lapack).gesv(n, 1, surface[0].data(), 3, rhs, 3);
+    }
+
+    /// Directional change of a normalized local orbital at fixed radius and linearization energies.
+    mdarray<double, 2>
+    local_orbital_response(int idxlo, std::vector<double> const& dv,
+                           decltype(lapw_point_core_t::states) const& dcore) const
+    {
+        if (rel_ != relativity_t::none) {
+            RTE_THROW("Local-orbital potential response requires nonrelativistic radial functions");
+        }
+        auto const& grid = atom_type_.radial_grid();
+        auto const& set  = lo_descriptors_.at(idxlo).rsd_set;
+        int n = static_cast<int>(set.size()), nr = grid.num_points();
+        RTE_ASSERT(n >= 1 && n <= 3);
+        Radial_solver solver(atom_type_.zn(), spherical_potential_, grid);
+        std::array<std::pair<radial_solver_result_t, radial_solver_result_t>, 3> radial;
+        lo_surface_matrix_t surface{};
+        for (int j = 0; j < n; ++j) {
+            auto const& rsd = set[j];
+            radial[j]       = solver.solve_potential_response(rsd.dme, rsd.l, rsd.enu, dv);
+            auto& [f, df]   = radial[j];
+            if (point_core_) {
+                point_core_->project_response(rsd.l, grid, f, df, dcore);
+            }
+            surface[j] = f.uderiv;
+        }
+        // B b = e for the local orbital, hence B db = -(dB) b for its response.
+        std::array<double, 3> b{}, db{};
+        b[n - 1] = 1;
+        if (solve_lo_matching(surface, n, b.data()) != 0) {
+            RTE_THROW("Singular local-orbital matching matrix");
+        }
+        for (int k = 0; k < n; ++k) {
+            for (int j = 0; j < n; ++j) {
+                db[k] -= radial[j].second.uderiv[k] * b[j];
+            }
+        }
+        if (solve_lo_matching(surface, n, db.data()) != 0) {
+            RTE_THROW("Singular local-orbital matching matrix for response");
+        }
+        mdarray<double, 2> u({nr, 2}), du({nr, 2});
+        u.zero();
+        du.zero();
+        Spline<double> norm2(grid), overlap(grid);
+        for (int i = 0; i < nr; ++i) {
+            for (int j = 0; j < n; ++j) {
+                auto const& [f, df] = radial[j];
+                u(i, 0) += b[j] * f.p[i] * grid.x_inv(i);
+                u(i, 1) += b[j] * f.rdudr[i];
+                du(i, 0) += (db[j] * f.p[i] + b[j] * df.p[i]) * grid.x_inv(i);
+                du(i, 1) += db[j] * f.rdudr[i] + b[j] * df.rdudr[i];
+            }
+            norm2(i)   = u(i, 0) * u(i, 0);
+            overlap(i) = u(i, 0) * du(i, 0);
+        }
+        double n2       = norm2.interpolate().integrate(2);
+        double dlognorm = overlap.interpolate().integrate(2) / n2;
+        double invnorm  = 1 / std::sqrt(n2);
+        for (int q = 0; q < 2; ++q) {
+            for (int i = 0; i < nr; ++i) {
+                du(i, q) = (du(i, q) - u(i, q) * dlognorm) * invnorm;
+            }
+        }
+        return du;
+    }
+
     int
     generate_lo_radial_functions()
     {
@@ -366,8 +438,7 @@ struct lapw_radial_basis_t
         for (int idxlo = 0; idxlo < atom_type_.num_lo_descriptors(); idxlo++) {
             try {
                 Spline<double> s(atom_type_.radial_grid());
-                double a[3][3];
-                double rderiv[3][3];
+                lo_surface_matrix_t rderiv{};
 
                 /* number of radial functions */
                 int num_rf = static_cast<int>(this->lo_descriptors_[idxlo].rsd_set.size());
@@ -395,14 +466,14 @@ struct lapw_radial_basis_t
 
                     for (int i = 0; i < num_rf; i++) {
                         /* matrix of derivatives */
-                        a[irf][i] = rderiv[irf][i] = result.uderiv[i];
+                        rderiv[irf][i] = result.uderiv[i];
                     }
                 }
 
                 double b[]    = {0, 0, 0};
                 b[num_rf - 1] = 1.0;
 
-                int info = la::wrap(la::lib_t::lapack).gesv(num_rf, 1, &a[0][0], 3, b, 3);
+                int info = solve_lo_matching(rderiv, num_rf, b);
 
                 if (info) {
                     std::stringstream s;

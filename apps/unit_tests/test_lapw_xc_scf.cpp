@@ -226,7 +226,12 @@ test_lapw_xc_scf(bool collinear)
                         f[i] *= 1 + h;
                     }
                 }
-                return std::pair{lapw_point_core_t(type, v, std::move(x)), Radial_solver(type.zn(), v, radial)};
+                auto rb1         = std::make_unique<lapw_radial_basis_t>(type, relativity_t::none, v);
+                rb1->point_core_ = std::make_unique<lapw_point_core_t>(type, v, std::move(x));
+                if (rb1->generate_lo_radial_functions()) {
+                    RTE_THROW("Failed to generate perturbed local orbitals");
+                }
+                return std::pair{std::move(rb1), Radial_solver(type.zn(), v, radial)};
             };
             constexpr double h = 1e-3;
             auto p = perturbed(h), m = perturbed(-h);
@@ -238,8 +243,8 @@ test_lapw_xc_scf(bool collinear)
                     radial_response_error = std::max(radial_response_error, std::abs(fd - deriv) / (1 + std::abs(fd)));
                 }
             };
-            auto const& cp      = p.first.states.at(0).front();
-            auto const& cm      = m.first.states.at(0).front();
+            auto const& cp      = p.first->point_core_->states.at(0).front();
+            auto const& cm      = m.first->point_core_->states.at(0).front();
             auto const& tangent = dcore.at(0).front();
             check(cp.energy, cm.energy, tangent.energy);
             for (size_t i = 0; i < dv.size(); ++i) {
@@ -252,14 +257,21 @@ test_lapw_xc_scf(bool collinear)
                 core.project_response(0, radial, f, df, dcore);
                 auto fp = p.second.solve(relativity_t::none, dme, 0, -0.3);
                 auto fm = m.second.solve(relativity_t::none, dme, 0, -0.3);
-                p.first.project(0, radial, fp);
-                m.first.project(0, radial, fm);
+                p.first->point_core_->project(0, radial, fp);
+                m.first->point_core_->project(0, radial, fm);
                 for (size_t i = 0; i < dv.size(); ++i) {
                     check(fp.p[i], fm.p[i], df.p[i]);
                     check(fp.rdudr[i], fm.rdudr[i], df.rdudr[i]);
                 }
                 for (int i = 0; i < 3; ++i) {
                     check(fp.uderiv[i], fm.uderiv[i], df.uderiv[i]);
+                }
+            }
+            auto dlo = rb.local_orbital_response(0, dv, dcore);
+            auto ilo = type.indexr().index_of(rf_lo_index(0));
+            for (int q = 0; q < 2; ++q) {
+                for (int i = 0; i < radial.num_points(); ++i) {
+                    check(p.first->radial_functions_(i, ilo, q), m.first->radial_functions_(i, ilo, q), dlo(i, q));
                 }
             }
         }
