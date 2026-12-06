@@ -787,6 +787,16 @@ test_lapw_xc_scf(bool collinear)
         deriv[j].insert(deriv[j].end(), {sc.band_energy, sc.core_energy, sc.entropy});
         slopes[j] = solver.free_energy_derivative(gs.density(), dirs[j], sc, explicit_xc);
     }
+    if (!collinear) {
+        auto const& force = gs.forces().calc_forces_total();
+        auto stress       = gs.stress().calc_stress_total();
+        std::array<double, 3> public_slopes{-force(0, 0), cell.omega() * stress(0, 0), cell.omega() * stress(0, 1)};
+        for (size_t j = 0; j < dirs.size(); ++j) {
+            if (!std::isfinite(public_slopes[j]) || std::abs(public_slopes[j] - slopes[j]) > 2e-7)
+                return 1;
+            slopes[j] = public_slopes[j];
+        }
+    }
     auto independent_scf = [&](xc_geometry_direction_t const& dir, double t) {
         move_geometry(dir, t);
         ctx.update();

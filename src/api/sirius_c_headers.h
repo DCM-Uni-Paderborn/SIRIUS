@@ -3943,6 +3943,31 @@ sirius_set_xc_quadrature_direction_callback(void* const* handler__, void (*fptr_
                                             int* error_code__);
 
 /*
+sirius_set_xc_response_tolerance:
+  doc: >-
+    Set the relative residual tolerance of the coupled LAPW response solve
+    before context initialization. Default is 1e-8. The tolerance must be finite,
+    positive, less than one and identical on every context rank. Choose it
+    consistently with the numerical precision of the host XC Hessian evaluator.
+    It does not change the SCF or XC evaluation tolerances.
+  arguments:
+    handler:
+      type: ctx_handler
+      attr: in, required
+      doc: Simulation context handler.
+    tolerance:
+      type: double
+      attr: in, required
+      doc: Relative rho/tau response residual tolerance.
+    error_code:
+      type: int
+      attr: out, optional
+      doc: Error code.
+*/
+void
+sirius_set_xc_response_tolerance(void* const* handler__, double const* tolerance__, int* error_code__);
+
+/*
 sirius_set_xc_point_hessian_callback:
   doc: >-
     Register a joint field and quadrature XC Hessian-vector evaluator after the
