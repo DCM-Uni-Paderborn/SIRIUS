@@ -86,6 +86,18 @@ struct xc_geometry_derivatives_t
     }
 };
 
+/// Independent Cartesian atom displacements and lattice-column changes (bohr), identical on all ranks.
+struct xc_geometry_direction_t
+{
+    std::vector<std::array<double, 3>> atoms;
+    std::array<double, 9> lattice{};
+
+    explicit xc_geometry_direction_t(int num_atoms)
+        : atoms(num_atoms)
+    {
+    }
+};
+
 /// Globally reduced XC energy and its local primitive-field derivatives.
 /** For a possibly nonlocal discrete energy E=F({rho_p,g_p,tau_p},weights),
  *  the point callback returns raw dE/drho_p, dE/dg_p and dE/dtau_p.
