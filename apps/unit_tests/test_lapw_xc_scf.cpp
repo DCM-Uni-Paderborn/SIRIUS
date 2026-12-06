@@ -9,6 +9,7 @@
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/diagonalize.hpp"
 #include "hamiltonian/lapw_valence_response.hpp"
+#include "hamiltonian/lapw_matrix_response.hpp"
 
 using namespace sirius;
 
@@ -127,6 +128,7 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         for (int i = 0; i < 3; ++i)
             x[i] += t * geometry.atoms[0][i];
         uc.atom(0).set_position(uc.get_fractional_coordinates(x));
+        ctx.update();
         ks.update();
     };
     auto values = [&](Field4D const& rho, Field4D const& tau) {
@@ -144,13 +146,30 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         }
         return v;
     };
+    auto overlap = [&](Hamiltonian0<double> const& h, bool derivative) {
+        std::vector<std::complex<double>> data;
+        for (auto it : ks.spl_num_kpoints()) {
+            auto& kp = *ks.get<double>(it.i);
+            int n = kp.gklo_basis_size(), bs = ctx.cyclic_block_size();
+            LAPW_valence_response::matrix_t sm(n, n, ctx.blacs_grid(), bs, bs);
+            if (derivative) {
+                lapw_overlap_response(kp, h.lapw_basis(), &geometry, &dr, sm);
+            } else {
+                LAPW_valence_response::matrix_t hm(n, n, ctx.blacs_grid(), bs, bs);
+                Hamiltonian_k<double>(h, kp).set_fv_h_o(0, hm, sm);
+            }
+            if (sm.size_local())
+                data.insert(data.end(), sm.at(memory_t::host), sm.at(memory_t::host) + sm.size_local());
+        }
+        return data;
+    };
     Density d(ctx, true);
     auto orbitals = [&](double t) {
         set_cell(t);
         auto v = rb.spherical_potential_;
         for (size_t ir = 0; ir < v.size(); ++ir)
             v[ir] += t * dv[ir];
-        LAPW_radial_basis b(uc, relativity_t::none, {std::move(v)}, xc);
+        auto b = std::make_shared<LAPW_radial_basis>(uc, relativity_t::none, std::vector<std::vector<double>>{v}, xc);
         size_t k{0};
         for (auto it : ks.spl_num_kpoints()) {
             auto& kp   = *ks.get<double>(it.i);
@@ -158,18 +177,21 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
             for (int s = 0; s < ctx.num_spins(); ++s) {
                 remap_lapw_evec_to_slab(kp.gkvec().num_gvec(), uc.mt_lo_basis_size(), ctx.num_fv_states(), z[k++], slab,
                                         kp.comm());
-                kp.generate_lapw_wave_functions(slab, kp.spinor_wave_functions(), s, b);
+                kp.generate_lapw_wave_functions(slab, kp.spinor_wave_functions(), s, *b);
             }
         }
-        d.generate<double>(ks, b, false, false, true);
-        return values(d, d.kinetic_density());
+        d.generate<double>(ks, *b, false, false, true);
+        return std::pair{values(d, d.kinetic_density()), overlap(Hamiltonian0<double>(h0.potential(), b), false)};
     };
-    auto base          = lapw_valence_fields(ks, basis, p);
-    auto result        = values(base.rho, base.tau);
-    auto tangent       = lapw_valence_fields(ks, basis, p, &geometry, &dr);
-    auto deriv         = values(tangent.rho, tangent.tau);
-    constexpr double h = 4e-4;
-    auto reference = orbitals(0), plus = orbitals(h), minus = orbitals(-h);
+    auto base            = lapw_valence_fields(ks, basis, p);
+    auto result          = values(base.rho, base.tau);
+    auto tangent         = lapw_valence_fields(ks, basis, p, &geometry, &dr);
+    auto deriv           = values(tangent.rho, tangent.tau);
+    constexpr double h   = 4e-4;
+    auto ds              = overlap(h0, true);
+    auto [reference, s0] = orbitals(0);
+    auto [plus, sp]      = orbitals(h);
+    auto [minus, sm]     = orbitals(-h);
     set_cell(0);
     std::array<double, 2> error{};
     for (size_t i = 0; i < result.size(); ++i) {
@@ -180,6 +202,17 @@ check_valence_fields(K_point_set& ks, Hamiltonian0<double> const& h0,
         };
         error[0] = std::max(error[0], check(result[i], reference[i]));
         error[1] = std::max(error[1], check(deriv[i], fd));
+    }
+    double metric_error{0};
+    for (size_t i = 0; i < ds.size(); ++i) {
+        auto fd      = (sp[i] - sm[i]) / (2 * h);
+        auto diff    = std::abs(fd - ds[i]) / (1 + std::abs(fd));
+        metric_error = std::isfinite(diff) ? std::max(metric_error, diff) : std::numeric_limits<double>::infinity();
+    }
+    ctx.comm().allreduce<double, mpi::op_t::max>(&metric_error, 1);
+    if (metric_error > 2e-6) {
+        std::cerr << "LAPW overlap derivative error: " << metric_error << '\n';
+        return 1;
     }
     ctx.comm().allreduce<double, mpi::op_t::max>(error.data(), 2);
     if (error[0] > 2e-8 || error[1] > 2e-5) {

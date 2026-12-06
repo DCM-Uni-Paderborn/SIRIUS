@@ -4,49 +4,13 @@
  */
 
 #include "lapw_valence_fields.hpp"
+#include "lapw/valence_map.hpp"
 
 namespace sirius {
 namespace {
 
 using zmat        = mdarray<std::complex<double>, 2>;
 using spin_matrix = mdarray<std::complex<double>, 3>;
-
-/// Map independent coefficients to augmented-wave and local-orbital coefficients of one atom.
-zmat
-atom_map(K_point<double> const& kp, Atom const& atom, lapw_radial_basis_t const& rb, int lo_offset,
-         lapw_radial_basis_t::radial_response_t const* radial, r3::vector<double> const* dx,
-         r3::matrix<double> const& strain)
-{
-    auto const& g = kp.gkvec();
-    int naw = atom.type().mt_aw_basis_size(), mt = atom.type().mt_basis_size();
-    zmat m({mt, kp.gklo_basis_size()}), alm({g.count(), naw});
-    m.zero();
-    auto insert = [&]() {
-        for (int i = 0; i < naw; ++i)
-            for (int j = 0; j < g.count(); ++j)
-                m(i, g.offset() + j) += alm(j, i);
-    };
-    auto const& matching = kp.alm_coeffs_loc();
-    if (!radial && !dx) {
-        matching.generate<false>(atom, alm, rb);
-        insert();
-    }
-    if (radial) {
-        matching.generate_potential_response<false>(atom, *radial, alm, rb);
-        insert();
-    }
-    if (dx) {
-        matching.generate_geometry_response<false>(atom, *dx, strain, alm, rb);
-        insert();
-    }
-    kp.comm().allreduce(m.at(memory_t::host), m.size());
-    if (!radial && !dx) {
-        for (int i = naw; i < mt; ++i) {
-            m(i, lo_offset + i - naw) = 1;
-        }
-    }
-    return m;
-}
 
 // The atom density matrix uses conjugate(c_i) c_j, i.e. the transpose of M P M^H.
 void
@@ -136,15 +100,7 @@ lapw_valence_fields(K_point_set& ks__, LAPW_radial_basis const& basis__, std::ve
     if (invalid) {
         RTE_THROW("Invalid scalar/collinear LAPW valence field inputs");
     }
-    r3::matrix<double> strain;
-    if (geometry__) {
-        for (int j = 0; j < 3; ++j) {
-            for (int i = 0; i < 3; ++i) {
-                strain(i, j) = geometry__->lattice[i + 3 * j];
-            }
-        }
-        strain = dot(strain, uc.inverse_lattice_vectors());
-    }
+    auto strain  = geometry__ ? lapw_strain(uc, *geometry__) : r3::matrix<double>{};
     double trace = strain(0, 0) + strain(1, 1) + strain(2, 2);
     spin_matrix fg({ng, ns, 2});
     fg.zero();
@@ -186,13 +142,13 @@ lapw_valence_fields(K_point_set& ks__, LAPW_radial_basis const& basis__, std::ve
         for (int ia = 0; ia < na; ++ia) {
             auto const& atom = uc.atom(ia);
             auto const& rb   = basis__.radial_basis(atom_index_t::global(ia));
-            auto m           = atom_map(kp, atom, rb, lo, nullptr, nullptr, strain);
+            auto m           = lapw_atom_map(kp, atom, rb, lo, nullptr, nullptr, strain);
             zmat dm;
             if (tangent) {
                 auto xyz = geometry__ ? geometry__->atoms[ia] : std::array<double, 3>{};
                 r3::vector<double> dx{xyz[0], xyz[1], xyz[2]};
-                dm = atom_map(kp, atom, rb, lo, radial__ ? &(*radial__)[atom.symmetry_class().id()] : nullptr,
-                              geometry__ ? &dx : nullptr, strain);
+                dm = lapw_atom_map(kp, atom, rb, lo, radial__ ? &(*radial__)[atom.symmetry_class().id()] : nullptr,
+                                   geometry__ ? &dx : nullptr, strain);
             }
             if (ia % kp.comm().size() == kp.comm().rank()) {
                 add_atom_matrix(m, dm, p, kp.weight(), local[ia]);
