@@ -11,6 +11,11 @@
 
 namespace sirius {
 
+/// Fourier coefficients of the change in interstitial volume fraction at fixed sphere radii.
+std::vector<std::complex<double>>
+lapw_interstitial_mask_derivative(Unit_cell const& uc, fft::Gvec const& gvec, xc_geometry_direction_t const& direction,
+                                  r3::matrix<double> const& strain);
+
 /// First variation of the scalar/collinear external-XC LAPW eigenproblem at fixed sphere radii.
 /// Construct collectively on the context. Assembly only uses the current k-point communicator.
 class LAPW_matrix_response

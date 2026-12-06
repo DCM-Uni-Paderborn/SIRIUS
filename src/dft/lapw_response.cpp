@@ -4,7 +4,9 @@
  */
 
 #include "lapw_response.hpp"
+#include <fmt/format.h>
 #include "mixer/anderson_stable_mixer.hpp"
+#include "lapw/valence_map.hpp"
 
 namespace sirius {
 
@@ -244,6 +246,58 @@ LAPW_response::geometry_response(Density const& density, xc_geometry_direction_t
     auto xc  = h_.potential().lapw_xc_response(density, nullptr, nullptr, &direction);
     auto rhs = potential_response(*dv, xc, &direction);
     return solve(density, rhs, tolerance, max_iterations);
+}
+
+double
+LAPW_response::free_energy_derivative(Density const& density, xc_geometry_direction_t const& direction,
+                                      result_t const& response, xc_geometry_derivatives_t const& explicit_xc) const
+{
+    auto& ctx      = ks_.ctx();
+    auto const& uc = ctx.unit_cell();
+    auto& p        = h_.potential();
+    if (direction.atoms.size() != static_cast<size_t>(uc.num_atoms()) ||
+        explicit_xc.atoms.size() != direction.atoms.size() || &density.ctx() != &ctx || &response.rho.ctx() != &ctx ||
+        &response.tau.ctx() != &ctx)
+        RTE_THROW("Mismatched fields or atom displacements in the LAPW free-energy response");
+    auto strain  = lapw_strain(uc, direction);
+    double trace = strain(0, 0) + strain(1, 1) + strain(2, 2);
+    auto mask    = lapw_interstitial_mask_derivative(uc, ctx.gvec(), direction, strain);
+    Smooth_periodic_function<double> measure(ctx.spfft<double>(), ctx.gvec_fft_sptr());
+    for (int i = 0; i < ctx.gvec().count(); ++i)
+        measure.f_pw_local(i) = mask[ctx.gvec().offset() + i];
+    measure.fft_transform(1);
+    auto dv     = p.hartree_response(response.rho.scalar());
+    auto moving = p.hartree_geometry_response(density.rho(), direction);
+    axpy(1., *moving, *dv);
+    auto const& vh = p.hartree_potential();
+    double dha     = inner(response.rho.scalar(), vh) + inner(density.rho(), *dv) +
+                     inner(density.rho().rg(), vh.rg(), [&](int i) { return measure.value(i) + trace * ctx.theta(i); });
+    double dnuc{0};
+    for (auto it : uc.spl_num_atoms())
+        dnuc -= 0.5 * uc.atom(it.i).zn() * y00 * dv->mt()[it.i](0, 0);
+    ctx.comm().allreduce(&dnuc, 1);
+
+    // In E_xc - <u,v_xc> the field variation cancels. Differentiate the
+    // covectors and the Fourier volume normalization, and add explicit grid motion.
+    auto dxc         = p.lapw_xc_response(density, &response.rho, &response.tau, &direction);
+    auto const& base = *p.lapw_point_xc();
+    for (int s = 0; s < ctx.num_spins(); ++s)
+        for (int i = 0; i < ctx.gvec().count(); ++i) {
+            dxc.rho[s].f_pw_local(i) += trace * base.rho[s].f_pw_local(i);
+            dxc.tau[s].f_pw_local(i) += trace * base.tau[s].f_pw_local(i);
+        }
+    auto dc = p.lapw_xc_contractions(density, &dxc);
+    double exc{0};
+    for (int ia = 0; ia < uc.num_atoms(); ++ia)
+        for (int k = 0; k < 3; ++k)
+            exc += explicit_xc.atoms[ia][k] * direction.atoms[ia][k];
+    for (int k = 0; k < 9; ++k)
+        exc += explicit_xc.lattice[k] * direction.lattice[k];
+    double result = response.band_energy + response.core_energy + response.entropy - 0.5 * dha + dnuc + exc - dc.rho -
+                    dc.magnetic - dc.tau;
+    if (!std::isfinite(result))
+        RTE_THROW("Nonfinite LAPW free-energy derivative");
+    return result;
 }
 
 } // namespace sirius

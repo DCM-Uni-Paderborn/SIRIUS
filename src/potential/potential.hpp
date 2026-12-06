@@ -820,7 +820,7 @@ class Potential : public Field4D
     }
 
     lapw_xc_contractions_t
-    lapw_xc_contractions(Density const& density__) const;
+    lapw_xc_contractions(Density const& density__, lapw_xc_field_adjoint_t const* covectors = nullptr) const;
 
     auto&
     kinetic_potential()

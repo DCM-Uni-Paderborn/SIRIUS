@@ -8,15 +8,10 @@
 #include "lapw/kinetic_density.hpp"
 
 namespace sirius {
-namespace {
-
-using zmat        = matrix<std::complex<double>>;
-using dist_matrix = la::dmatrix<std::complex<double>>;
-
 // The sphere form factor is R^3 j_1(z)/z, with derivative -R^4 j_2(z)/z for z=|G|R.
 std::vector<std::complex<double>>
-mask_derivative(Unit_cell const& uc, fft::Gvec const& gvec, xc_geometry_direction_t const& direction,
-                r3::matrix<double> const& strain)
+lapw_interstitial_mask_derivative(Unit_cell const& uc, fft::Gvec const& gvec, xc_geometry_direction_t const& direction,
+                                  r3::matrix<double> const& strain)
 {
     std::vector<std::complex<double>> mask(gvec.num_gvec());
     double trace = strain(0, 0) + strain(1, 1) + strain(2, 2);
@@ -38,6 +33,10 @@ mask_derivative(Unit_cell const& uc, fft::Gvec const& gvec, xc_geometry_directio
     }
     return mask;
 }
+
+namespace {
+using zmat        = matrix<std::complex<double>>;
+using dist_matrix = la::dmatrix<std::complex<double>>;
 
 // Project d(M^H A M) directly into the local block of the distributed PW/LO matrix.
 void
@@ -167,7 +166,8 @@ LAPW_matrix_response::LAPW_matrix_response(Hamiltonian0<double> const& h, xc_geo
             RTE_THROW("Spherical potential direction does not match the radial grid");
     }
     strain_ = geometry ? lapw_strain(uc, *geometry) : r3::matrix<double>{};
-    mask_   = geometry ? mask_derivative(uc, ctx.gvec(), *geometry, strain_) : std::vector<std::complex<double>>(ng);
+    mask_   = geometry ? lapw_interstitial_mask_derivative(uc, ctx.gvec(), *geometry, strain_)
+                       : std::vector<std::complex<double>>(ng);
     Smooth_periodic_function<double> mask(ctx.spfft<double>(), ctx.gvec_fft_sptr());
     for (int i = 0; i < ctx.gvec().count(); ++i)
         mask.f_pw_local(i) = mask_[ctx.gvec().offset() + i];

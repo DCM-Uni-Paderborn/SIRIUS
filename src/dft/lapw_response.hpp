@@ -43,6 +43,10 @@ class LAPW_response
     result_t
     geometry_response(Density const& density, xc_geometry_direction_t const& direction, double tolerance,
                       int max_iterations) const;
+    /// Directional derivative of the finite-temperature energy of the converged LAPW calculation.
+    double
+    free_energy_derivative(Density const& density, xc_geometry_direction_t const& direction, result_t const& response,
+                           xc_geometry_derivatives_t const& explicit_xc) const;
 };
 
 } // namespace sirius

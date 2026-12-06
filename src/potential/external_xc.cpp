@@ -73,9 +73,9 @@ xc_point_set_t::validate(Simulation_context const& ctx__) const
 }
 
 lapw_xc_contractions_t
-Potential::lapw_xc_contractions(Density const& density) const
+Potential::lapw_xc_contractions(Density const& density, lapw_xc_field_adjoint_t const* covectors) const
 {
-    auto const& d = *lapw_xc_;
+    auto const& d = covectors ? *covectors : *lapw_xc_;
     std::array<double, 3> sum{};
     int ns = ctx_.num_spins();
     for (int s = 0; s < ns; s++) {

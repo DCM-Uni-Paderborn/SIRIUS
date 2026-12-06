@@ -672,10 +672,16 @@ test_lapw_xc_scf(bool collinear)
     auto joint            = flatten(
             potential.lapw_xc_response(gs.density(), &gs.density(), &gs.density().kinetic_density(), &direction));
     Density perturbed(ctx, true);
-    auto pos       = cell.atom(0).position();
-    auto move_atom = [&](double h) {
-        auto shifted = pos + cell.get_fractional_coordinates(r3::vector<double>{h, 0, 0});
-        cell.atom(0).set_position(shifted);
+    auto pos           = cell.atom(0).position();
+    auto lattice       = cell.lattice_vectors();
+    auto move_geometry = [&](xc_geometry_direction_t const& dir, double t) {
+        double h = t * dir.atoms[0][0];
+        auto a   = lattice;
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < 3; ++i)
+                a(i, j) += t * dir.lattice[i + 3 * j];
+        cell.set_lattice_vectors(a);
+        cell.atom(0).set_position(cell.get_fractional_coordinates(dot(lattice, pos) + r3::vector<double>{h, 0, 0}));
         auto q                = std::make_shared<xc_point_set_t>(ctx);
         q->coordinates        = reference_points;
         q->energy_weights     = reference_weights;
@@ -692,7 +698,7 @@ test_lapw_xc_scf(bool collinear)
         }
     };
     auto xc_at = [&](double h) {
-        move_atom(h);
+        move_geometry(direction, h);
         Potential p(ctx);
         p.xc(gs.density());
         double e = p.energy_exc(gs.density());
@@ -767,11 +773,22 @@ test_lapw_xc_scf(bool collinear)
     diagonalize<double, double>(h0, ks, 1e-11, 1);
     ks.find_band_occupancies<double>();
     LAPW_response solver(h0, ks);
-    auto sc    = solver.geometry_response(gs.density(), direction, 1e-7, 64);
-    auto deriv = field_values(sc.rho, sc.tau);
-    deriv.insert(deriv.end(), {sc.band_energy, sc.core_energy, sc.entropy});
-    auto independent_scf = [&](double t) {
-        move_atom(t);
+    std::array<xc_geometry_direction_t, 3> dirs{direction, xc_geometry_direction_t(1), xc_geometry_direction_t(1)};
+    // Normal xx and simple xy strain, with the atom following the cell at fixed fractional position.
+    dirs[1].lattice[0]  = lattice(0, 0);
+    dirs[1].atoms[0][0] = centre[0];
+    dirs[2].lattice[3]  = lattice(1, 1);
+    dirs[2].atoms[0][0] = centre[1];
+    std::array<std::vector<double>, 3> deriv;
+    std::array<double, 3> slopes{};
+    for (size_t j = 0; j < dirs.size(); ++j) {
+        auto sc  = solver.geometry_response(gs.density(), dirs[j], 1e-7, 64);
+        deriv[j] = field_values(sc.rho, sc.tau);
+        deriv[j].insert(deriv[j].end(), {sc.band_energy, sc.core_energy, sc.entropy});
+        slopes[j] = solver.free_energy_derivative(gs.density(), dirs[j], sc, explicit_xc);
+    }
+    auto independent_scf = [&](xc_geometry_direction_t const& dir, double t) {
+        move_geometry(dir, t);
         ctx.update();
         ks.update();
         DFT_ground_state displaced(ks);
@@ -782,13 +799,17 @@ test_lapw_xc_scf(bool collinear)
         auto const& d = displaced.density();
         auto v        = field_values(d, d.kinetic_density());
         v.insert(v.end(), {ks.valence_eval_sum(), d.core_eval_sum(), ks.entropy_sum()});
-        return v;
+        return std::pair{std::move(v), displaced.total_energy() + ks.entropy_sum()};
     };
-    auto plus = independent_scf(eps), minus = independent_scf(-eps);
-    double sc_error = derivative_error(ctx, deriv, plus, minus, eps);
-    if (sc_error > 2e-5) {
-        std::cerr << "Self-consistent geometry derivative error: " << sc_error << '\n';
-        return 1;
+    for (size_t j = 0; j < dirs.size(); ++j) {
+        auto plus = independent_scf(dirs[j], eps), minus = independent_scf(dirs[j], -eps);
+        double sc_error = derivative_error(ctx, deriv[j], plus.first, minus.first, eps);
+        double fd_free  = (plus.second - minus.second) / (2 * eps);
+        if (!std::isfinite(fd_free) || std::abs(fd_free - slopes[j]) > 2e-6 || sc_error > 2e-5) {
+            std::cerr << "LAPW direction " << j << ", free-energy derivative: " << slopes[j]
+                      << ", finite difference: " << fd_free << ", field error: " << sc_error << '\n';
+            return 1;
+        }
     }
     return 0;
 }
