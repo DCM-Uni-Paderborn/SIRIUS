@@ -172,11 +172,15 @@ test_lapw_xc_scf(bool collinear)
                 double w    = strength * 0.1 * in.points->energy_weights[p];
                 out.vrho[i] = -(0.1 + 0.05 * s) * w * in.rho[i];
                 out.vtau[i] = (0.03 + 0.01 * s) * w * in.tau[i];
-                out.energy += 0.5 * (in.rho[i] * out.vrho[i] + in.tau[i] * out.vtau[i]);
+                double e    = 0.5 * (in.rho[i] * out.vrho[i] + in.tau[i] * out.vtau[i]);
                 for (int x = 0; x < 3; ++x) {
                     int j            = p + in.num_points * (x + 3 * s);
                     out.vgradient[j] = 0.002 * w * in.gradient[j];
-                    out.energy += 0.5 * in.gradient[j] * out.vgradient[j];
+                    e += 0.5 * in.gradient[j] * out.vgradient[j];
+                }
+                out.energy += e;
+                if (out.geometry) {
+                    out.geometry->energy_weights[p] += e / in.points->energy_weights[p];
                 }
                 if (s == 1) {
                     spin_difference += w * std::abs(in.rho[i] - in.rho[p]);
@@ -185,6 +189,20 @@ test_lapw_xc_scf(bool collinear)
         }
         context.comm().allreduce(&out.energy, 1);
         context.comm().allreduce(&spin_difference, 1);
+    };
+    auto reference_points  = points->coordinates;
+    auto reference_weights = points->energy_weights;
+    auto x_velocity        = [&](size_t p) {
+        auto const& xyz = reference_points[p];
+        double r        = std::hypot(xyz[0] - centre[0], xyz[1] - centre[1], xyz[2] - centre[2]);
+        return r < type.mt_radius() ? 1 + 0.1 * r * r : 0.17;
+    };
+    ctx.cb().external_xc_geometry_ = ctx.cb().external_xc_;
+    ctx.cb().external_xc_pullback_ = [&](auto const& c, auto const&, auto const& d, auto& out) {
+        for (size_t j = 0; j < reference_points.size(); ++j) {
+            out.atoms[0][0] += x_velocity(j) * d.coordinates[j][0] + 0.12 * reference_weights[j] * d.energy_weights[j];
+        }
+        c.comm().allreduce(&out.atoms[0][0], 1);
     };
     ctx.initialize();
     K_point_set ks(ctx);
@@ -331,6 +349,38 @@ test_lapw_xc_scf(bool collinear)
     double expected      = c.rho + c.magnetic + c.tau - core_term;
     if (!std::isfinite(slope) || std::abs(slope - expected) > 1e-7) {
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
+        return 1;
+    }
+    strength         = 1;
+    auto explicit_xc = potential.external_xc_geometry(gs.density());
+    auto pos         = cell.atom(0).position();
+    auto xc_at       = [&](double h) {
+        auto shifted = pos + cell.get_fractional_coordinates(r3::vector<double>{h, 0, 0});
+        cell.atom(0).set_position(shifted);
+        auto q                = std::make_shared<xc_point_set_t>(ctx);
+        q->coordinates        = reference_points;
+        q->energy_weights     = reference_weights;
+        q->descriptor_weights = points->descriptor_weights;
+        q->block_sizes        = points->block_sizes;
+        q->block_centres      = points->block_centres;
+        for (auto& b : q->block_centres) {
+            b[0] += h;
+        }
+        ctx.cb().external_xc_points_ = q;
+        for (size_t j = 0; j < reference_points.size(); ++j) {
+            q->coordinates[j][0] = reference_points[j][0] + h * x_velocity(j);
+            q->energy_weights[j] = reference_weights[j] * (1 + 0.12 * h);
+        }
+        Potential p(ctx);
+        p.xc(gs.density());
+        return p.energy_exc(gs.density());
+    };
+    double forward = xc_at(eps);
+    double fd      = (forward - xc_at(-eps)) / (2 * eps);
+    cell.atom(0).set_position(pos);
+    ctx.cb().external_xc_points_ = points;
+    if (!std::isfinite(fd) || std::abs(fd - explicit_xc.atoms[0][0]) > 1e-6) {
+        std::cerr << "Explicit point XC geometry: " << explicit_xc.atoms[0][0] << ", finite difference: " << fd << '\n';
         return 1;
     }
     return check_sampling_derivative(gs.density(), centre);

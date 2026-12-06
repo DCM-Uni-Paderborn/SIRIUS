@@ -345,6 +345,56 @@ evaluate(Simulation_context const& ctx, xc_callback_input_t const& in, xc_callba
     }
 }
 
+xc_geometry_derivatives_t
+pull_back_geometry(Simulation_context const& ctx, xc_point_set_t const& q, xc_point_derivatives_t const& d,
+                   mdarray<double, 2> const& core_atoms, r3::matrix<double> const& lattice)
+{
+    int nat = ctx.unit_cell().num_atoms(), failed{0};
+    xc_geometry_derivatives_t result(nat);
+    try {
+        ctx.cb().external_xc_pullback_(ctx, q, d, result);
+    } catch (std::exception const&) {
+        failed = 1;
+    }
+    failed |= result.atoms.size() != static_cast<size_t>(ctx.unit_cell().num_atoms());
+    std::vector<double> values(result.lattice.begin(), result.lattice.end());
+    for (auto const& atom : result.atoms) {
+        values.insert(values.end(), atom.begin(), atom.end());
+    }
+    for (double x : values) {
+        failed |= !std::isfinite(x);
+    }
+    ctx.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
+    if (failed) {
+        RTE_THROW("external XC quadrature pullback returned invalid geometry derivatives");
+    }
+    auto minimum = values, maximum = values;
+    ctx.comm().allreduce<double, mpi::op_t::min>(minimum.data(), minimum.size());
+    ctx.comm().allreduce<double, mpi::op_t::max>(maximum.data(), maximum.size());
+    for (size_t i = 0; i < values.size(); i++) {
+        if (maximum[i] - minimum[i] > 1e-12 * std::max(1.0, std::abs(minimum[i]))) {
+            RTE_THROW("external XC quadrature pullback must return globally summed derivatives on every rank");
+        }
+    }
+    for (int j = 0; j < 3; j++) {
+        for (int i = 0; i < 3; i++) {
+            result.lattice[i + 3 * j] += lattice(i, j);
+            failed |= !std::isfinite(result.lattice[i + 3 * j]);
+        }
+    }
+    for (int ia = 0; ia < nat; ia++) {
+        for (int x = 0; x < 3; x++) {
+            result.atoms[ia][x] += core_atoms(x, ia);
+            failed |= !std::isfinite(result.atoms[ia][x]);
+        }
+    }
+    ctx.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
+    if (failed) {
+        RTE_THROW("external XC geometry returned nonfinite derivatives");
+    }
+    return result;
+}
+
 } // namespace
 
 /// Evaluate the external functional and its variational orbital contribution.
@@ -496,9 +546,9 @@ Potential::xc_external(Density const& density__)
 xc_geometry_derivatives_t
 Potential::external_xc_geometry(Density const& density__) const
 {
-    int failed = ctx_.full_potential() || !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ ||
-                 !ctx_.cb().external_xc_geometry_ || !ctx_.cb().external_xc_pullback_ ||
-                 !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 || add_delta_mag_xc_ != 0;
+    int failed = !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ || !ctx_.cb().external_xc_geometry_ ||
+                 !ctx_.cb().external_xc_pullback_ || !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 ||
+                 add_delta_mag_xc_ != 0;
     ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
     if (failed) {
         RTE_THROW("external XC geometry requires point, field-geometry and quadrature-pullback callbacks");
@@ -509,9 +559,35 @@ Potential::external_xc_geometry(Density const& density__) const
     for (auto const& r : q.coordinates) {
         points.emplace_back(r);
     }
-    Smooth_periodic_function_sampler sampler(ctx_.gvec(), points);
     auto fields = orbital_fields(ctx_, density__);
     int nr = static_cast<int>(points.size()), ns = ctx_.num_spins();
+    if (ctx_.full_potential()) {
+        LAPW_xc_field_map map(density__, points);
+        auto input = map.sample(fields[0], fields[1]);
+        xc_point_fields_t adj(nr, ns);
+        adj.rho.zero();
+        adj.gradient.zero();
+        adj.tau.zero();
+        xc_point_derivatives_t d(q);
+        xc_callback_input_t in{nr,
+                               ns,
+                               unit_cell_.omega() / ctx_.fft_grid().num_points(),
+                               input.rho.at(memory_t::host),
+                               input.gradient.at(memory_t::host),
+                               input.tau.at(memory_t::host),
+                               &q};
+        xc_callback_output_t out{0, adj.rho.at(memory_t::host), adj.gradient.at(memory_t::host),
+                                 adj.tau.at(memory_t::host), &d};
+        evaluate(ctx_, in, out, ctx_.cb().external_xc_geometry_);
+        auto local = map.geometry_adjoint(fields[0], fields[1], adj);
+        for (int p = 0; p < nr; ++p) {
+            for (int x = 0; x < 3; ++x) {
+                d.coordinates[p][x] += local.points[p][x];
+            }
+        }
+        return pull_back_geometry(ctx_, q, d, local.atoms, local.lattice);
+    }
+    Smooth_periodic_function_sampler sampler(ctx_.gvec(), points);
     mdarray<double, 2> rho({nr, ns}), tau({nr, ns});
     mdarray<double, 3> grad({nr, 3, ns});
     xc_point_fields_t derivatives(nr, ns);
@@ -594,49 +670,7 @@ Potential::external_xc_geometry(Density const& density__) const
         ctx_.comm().allreduce(&core_lattice(0, 0), 9);
         lattice += core_lattice;
     }
-    xc_geometry_derivatives_t result(nat);
-    try {
-        ctx_.cb().external_xc_pullback_(ctx_, q, d, result);
-    } catch (std::exception const&) {
-        failed = 1;
-    }
-    failed |= result.atoms.size() != static_cast<size_t>(unit_cell_.num_atoms());
-    std::vector<double> values(result.lattice.begin(), result.lattice.end());
-    for (auto const& atom : result.atoms) {
-        values.insert(values.end(), atom.begin(), atom.end());
-    }
-    for (double x : values) {
-        failed |= !std::isfinite(x);
-    }
-    ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
-    if (failed) {
-        RTE_THROW("external XC quadrature pullback returned invalid geometry derivatives");
-    }
-    auto minimum = values, maximum = values;
-    ctx_.comm().allreduce<double, mpi::op_t::min>(minimum.data(), minimum.size());
-    ctx_.comm().allreduce<double, mpi::op_t::max>(maximum.data(), maximum.size());
-    for (size_t i = 0; i < values.size(); i++) {
-        if (maximum[i] - minimum[i] > 1e-12 * std::max(1.0, std::abs(minimum[i]))) {
-            RTE_THROW("external XC quadrature pullback must return globally summed derivatives on every rank");
-        }
-    }
-    for (int j = 0; j < 3; j++) {
-        for (int i = 0; i < 3; i++) {
-            result.lattice[i + 3 * j] += lattice(i, j);
-            failed |= !std::isfinite(result.lattice[i + 3 * j]);
-        }
-    }
-    for (int ia = 0; ia < nat; ia++) {
-        for (int x = 0; x < 3; x++) {
-            result.atoms[ia][x] += core_atoms(x, ia);
-            failed |= !std::isfinite(result.atoms[ia][x]);
-        }
-    }
-    ctx_.comm().allreduce<int, mpi::op_t::max>(&failed, 1);
-    if (failed) {
-        RTE_THROW("external XC geometry returned nonfinite derivatives");
-    }
-    return result;
+    return pull_back_geometry(ctx_, q, d, core_atoms, lattice);
 }
 
 } // namespace sirius

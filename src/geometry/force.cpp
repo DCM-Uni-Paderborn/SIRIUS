@@ -196,6 +196,9 @@ Force::calc_forces_total()
 mdarray<double, 2> const&
 Force::calc_forces_total(bool add_scf_corr)
 {
+    if (ctx_.full_potential() && ctx_.cb().external_xc_) {
+        RTE_THROW("FP-LAPW point XC forces require the self-consistent orbital and basis response");
+    }
     xc_geometry_derivatives_t geometry(ctx_.unit_cell().num_atoms());
     if (ctx_.cb().external_xc_) {
         geometry = potential_.external_xc_geometry(density_);
