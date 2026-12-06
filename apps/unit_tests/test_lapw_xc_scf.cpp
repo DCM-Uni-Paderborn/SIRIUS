@@ -7,6 +7,7 @@
 #include "density/lapw_xc_field_map.hpp"
 #include "dft/dft_ground_state.hpp"
 #include "hamiltonian/diagonalize.hpp"
+#include "hamiltonian/lapw_valence_response.hpp"
 
 using namespace sirius;
 
@@ -82,6 +83,109 @@ check_sampling_derivative(Density const& density, std::array<double, 3> centre)
     }
     ctx.comm().allreduce(&failed, 1);
     return failed;
+}
+
+int
+check_valence_response(Hamiltonian0<double> const& h0)
+{
+    auto& ctx = h0.ctx();
+    K_point_set ks(ctx);
+    ks.add_kpoint({0.07, -0.03, 0.02}, 0.35);
+    ks.add_kpoint({0.11, 0.08, -0.04}, 0.65);
+    ks.initialize();
+    auto direction = [](auto const& kp, int spin, auto& dh, auto& ds) {
+        for (int j = 0; j < dh.num_cols_local(); ++j) {
+            for (int i = 0; i < dh.num_rows_local(); ++i) {
+                int a = dh.irow(i), b = dh.icol(j);
+                dh(i, j) = a == b ? (1 - 2 * spin) * (kp.weight() + 0.03 * a)
+                                  : std::complex<double>{0.05, 0.02 * (a - b)} / (1.0 + a + b);
+                ds(i, j) = (a == b ? 0.03 : 0.01) / (1.0 + a + b);
+            }
+        }
+    };
+    auto sample = [&](double step) {
+        using matrix_t = LAPW_valence_response::matrix_t;
+        std::vector<mdarray<std::complex<double>, 2>> vectors;
+        for (auto it : ks.spl_num_kpoints()) {
+            auto& kp = *ks.get<double>(it.i);
+            Hamiltonian_k<double> hk(h0, kp);
+            int n = kp.gklo_basis_size(), bs = ctx.cyclic_block_size();
+            auto matrix = [&] {
+                return matrix_t(n, n, ctx.blacs_grid(), bs, bs, get_memory_pool(ctx.gen_evp_solver().host_memory_t()));
+            };
+            auto h = matrix(), s = matrix(), dh = matrix(), ds = matrix(), c = matrix();
+            for (int spin = 0; spin < ctx.num_spins(); ++spin) {
+                hk.set_fv_h_o(spin, h, s);
+                direction(kp, spin, dh, ds);
+                for (int j = 0; j < h.num_cols_local(); ++j) {
+                    for (int i = 0; i < h.num_rows_local(); ++i) {
+                        h(i, j) += step * dh(i, j);
+                        s(i, j) += step * ds(i, j);
+                    }
+                }
+                std::vector<double> e(n);
+                if (ctx.gen_evp_solver().solve(n, n, h, s, e.data(), c)) {
+                    RTE_THROW("Failed to diagonalize perturbed LAPW Hamiltonian");
+                }
+                vectors.push_back(c.get_full_matrix());
+                for (int b = 0; b < ctx.num_bands(); ++b) {
+                    kp.band_energy(b, spin, e[b]);
+                }
+            }
+        }
+        ks.sync_band<double, sync_band_t::energy>();
+        ks.find_band_occupancies<double>();
+        std::vector<std::complex<double>> density;
+        size_t k{0};
+        for (auto it : ks.spl_num_kpoints()) {
+            auto const& kp = *ks.get<double>(it.i);
+            for (int spin = 0; spin < ctx.num_spins(); ++spin) {
+                auto const& c = vectors[k++];
+                for (size_t j = 0; j < c.size(0); ++j) {
+                    for (size_t i = 0; i < c.size(0); ++i) {
+                        std::complex<double> p{0};
+                        for (int b = 0; b < ctx.num_bands(); ++b) {
+                            p += c(i, b) * kp.band_occupancy(b, spin) * std::conj(c(j, b));
+                        }
+                        density.push_back(p);
+                    }
+                }
+            }
+        }
+        return std::tuple{std::move(density), ks.valence_eval_sum(), ks.entropy_sum()};
+    };
+    auto reference = std::get<0>(sample(0));
+    LAPW_valence_response valence(h0, ks);
+    auto base          = valence.density_matrices();
+    auto response      = valence.apply(direction);
+    constexpr double h = 1e-5;
+    auto [p1, e1, s1]  = sample(h);
+    auto [p0, e0, s0]  = sample(-h);
+    size_t i{0};
+    double err{0};
+    auto check = [&](auto v, auto fd) {
+        double diff = std::abs(v - fd) / (1 + std::abs(fd));
+        err         = std::isfinite(diff) ? std::max(err, diff) : std::numeric_limits<double>::infinity();
+    };
+    for (auto const& p : base) {
+        for (size_t j = 0; j < p.size(); ++j, ++i) {
+            check(p[j], reference[i]);
+        }
+    }
+    i = 0;
+    for (auto const& p : response.density) {
+        for (size_t j = 0; j < p.size(); ++j, ++i) {
+            check(p[j], (p1[i] - p0[i]) / (2 * h));
+        }
+    }
+    check(response.band_energy, (e1 - e0) / (2 * h));
+    check(response.entropy, (s1 - s0) / (2 * h));
+    ctx.comm().allreduce<double, mpi::op_t::max>(&err, 1);
+    if (err > 1e-5) {
+        std::cerr << "LAPW valence response finite difference error: " << err << '\n';
+        return 1;
+    }
+    return 0;
 }
 
 int
@@ -383,7 +487,8 @@ test_lapw_xc_scf(bool collinear)
         std::cerr << "Explicit point XC geometry: " << explicit_xc.atoms[0][0] << ", finite difference: " << fd << '\n';
         return 1;
     }
-    return check_sampling_derivative(gs.density(), centre);
+    Hamiltonian0<double> h0(gs.potential(), basis);
+    return check_sampling_derivative(gs.density(), centre) || check_valence_response(h0);
 }
 
 int
