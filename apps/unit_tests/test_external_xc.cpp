@@ -1380,6 +1380,47 @@ test_point_symmetry()
 }
 
 int
+test_point_symmetry_mesh()
+{
+    auto setup = [](Simulation_context& ctx) {
+        ctx.cfg().parameters().use_symmetry(true);
+        auto q = std::make_shared<xc_point_set_t>(ctx);
+        if (ctx.comm().rank() == 0) {
+            for (int z = 0; z < 4; z++) {
+                for (int y = 0; y < 4; y++) {
+                    for (int x = 0; x < 4; x++) {
+                        q->coordinates.push_back(
+                                {8 * (0.2 + (x - 1.5) / 4), 9 * (0.3 + (y - 1.5) / 4), 10 * (0.4 + (z - 1.5) / 4)});
+                        q->energy_weights.push_back(ctx.unit_cell().omega() / 64);
+                        q->descriptor_weights.push_back(1.1 * ctx.unit_cell().omega() / 64);
+                    }
+                }
+            }
+            q->block_sizes   = {64};
+            q->block_centres = {{1.6, 2.7, 4.0}};
+        }
+        ctx.cb().external_xc_points_ = q;
+    };
+    auto ctx         = test_context(false, 0, true, true, true, true, 0, false, false, "gaussian", 0, setup);
+    auto mesh_energy = [&](bool reduce) {
+        K_point_set mesh(*ctx, {2, 1, 1}, {1, 0, 0}, reduce);
+        if (mesh.num_kpoints() != (reduce ? 1 : 2)) {
+            RTE_THROW("unexpected number of k-points in the external XC symmetry test");
+        }
+        DFT_ground_state gs(mesh);
+        gs.initial_state();
+        if (!gs.find(1e-10, 1e-11, 1e-11, 150, false).at("converged").get<bool>()) {
+            RTE_THROW("external XC symmetry test did not converge");
+        }
+        return free_energy(*ctx, mesh, gs.density(), gs.potential());
+    };
+    int failures{0};
+    Test_check check(failures, ctx->comm());
+    check("full and irreducible point XC energies", std::abs(mesh_energy(false) - mesh_energy(true)), 2e-9);
+    return failures;
+}
+
+int
 test_external_nlcc()
 {
     int failures = test_external_xc(false, 1, mpi::Communicator::world().size() > 1, true, false, true, false, 0);
@@ -1748,6 +1789,7 @@ main(int argc, char** argv)
     int result{0};
     if (argc == 2 && std::string(argv[1]) == "symmetry") {
         result += call_test("point quadrature symmetry", test_point_symmetry);
+        result += call_test("full and irreducible PW meshes", test_point_symmetry_mesh);
         for (bool paw : {false, true}) {
             result += call_test("symmetry-projected XC operator", test_external_xc_impl, false, 0, false, true, paw,
                                 false, false, 0, false, true);
