@@ -104,6 +104,10 @@ external_xc_stress(Simulation_context& ctx, Density const& density, Potential& p
             }
             wf::Wave_functions_fft<double> psi(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(s),
                                                wf::band_range(0, nb), wf::shuffle_to::fft_layout);
+            // The gradient contraction reads the host coefficients, as in the kinetic density.
+            if (psi.on_device()) {
+                psi.copy_to(memory_t::host);
+            }
             for (int ib = 0; ib < psi.num_wf_local(); ib++) {
                 auto band = psi.spl_num_wf().global_index(ib);
                 auto phi  = psi.at(memory_t::host, 0, wf::band_index(ib));
