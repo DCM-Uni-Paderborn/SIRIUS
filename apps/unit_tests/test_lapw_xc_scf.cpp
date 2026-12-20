@@ -12,7 +12,7 @@
 using namespace sirius;
 
 int
-test_lapw_xc_scf(bool collinear, bool occupied_core)
+test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta)
 {
     auto config                          = R"({"parameters": {
         "electronic_structure_method": "full_potential_lapwlo", "use_symmetry": false,
@@ -23,6 +23,16 @@ test_lapw_xc_scf(bool collinear, bool occupied_core)
     "iterative_solver": {"type": "exact", "min_tolerance": 1e-11},
     "mixer": {"type": "linear", "beta": 0.4, "use_hartree": false}})"_json;
     config["parameters"]["num_mag_dims"] = collinear ? 1 : 0;
+    if (meta) {
+        if (occupied_core) {
+            config["parameters"]["xc_functionals"] = {"XC_MGGA_X_SCAN", "XC_MGGA_C_SCAN"};
+        } else {
+            config["parameters"]["xc_functionals"] = {"XC_MGGA_X_TPSS", "XC_MGGA_C_TPSS"};
+        }
+        if (collinear) {
+            config["parameters"]["fixed_mag"] = 0.4;
+        }
+    }
     Simulation_context ctx(config);
     auto& cell = ctx.unit_cell();
     cell.set_lattice_vectors({{6, 0, 0}, {0, 7, 0}, {0, 0, 8}});
@@ -86,12 +96,10 @@ test_lapw_xc_scf(bool collinear, bool occupied_core)
         points->block_sizes   = {static_cast<int>(points->coordinates.size())};
         points->block_centres = {centre};
     }
-    ctx.cb().external_xc_points_ = points;
     int calls{0};
     double strength{1};
     double spin_difference{0};
-    ctx.cb().external_xc_ = [&](Simulation_context const& context, xc_callback_input_t const& in,
-                                xc_callback_output_t& out) {
+    auto callback = [&](Simulation_context const& context, xc_callback_input_t const& in, xc_callback_output_t& out) {
         ++calls;
         spin_difference = 0;
         for (int s = 0; s < in.num_spins; ++s) {
@@ -114,6 +122,10 @@ test_lapw_xc_scf(bool collinear, bool occupied_core)
         context.comm().allreduce(&out.energy, 1);
         context.comm().allreduce(&spin_difference, 1);
     };
+    if (!meta) {
+        ctx.cb().external_xc_points_ = points;
+        ctx.cb().external_xc_        = callback;
+    }
     ctx.initialize();
     K_point_set ks(ctx);
     ks.add_kpoint({0.07, -0.03, 0.02}, 1);
@@ -124,11 +136,28 @@ test_lapw_xc_scf(bool collinear, bool occupied_core)
     auto const& potential = gs.potential();
     auto c                = potential.lapw_xc_contractions(gs.density());
     auto energy           = potential.energy_exc(gs.density());
-    if (!result.at("converged").get<bool>() || !std::isfinite(energy) || std::abs(c.tau) < 1e-8 || calls < 2 ||
-        (collinear && spin_difference < 1e-6) || std::abs(c.rho + c.magnetic + c.tau - 2 * energy) > 1e-8) {
+    double expected_xc    = 2 * energy;
+    if (meta) {
+        auto scaled = [&](double h) {
+            Density d(ctx);
+            copy(gs.density(), d);
+            for (int s = 0; s < ctx.num_spins(); ++s) {
+                d.component(s) *= 1 + h;
+                d.kinetic_density().component(s) *= 1 + h;
+            }
+            Potential p(ctx);
+            p.generate(d, false, true);
+            return p.energy_exc(d);
+        };
+        expected_xc = (scaled(1e-5) - scaled(-1e-5)) / 2e-5;
+        std::cout << "Libxc XC contraction residual: " << c.rho + c.magnetic + c.tau - expected_xc << '\n';
+    }
+    if (!result.at("converged").get<bool>() || !std::isfinite(energy) || std::abs(c.tau) < 1e-8 ||
+        (!meta && (calls < 2 || (collinear && spin_difference < 1e-6))) ||
+        !(std::abs(c.rho + c.magnetic + c.tau - expected_xc) < 1e-8)) {
         std::cerr << "SCF converged: " << result.at("converged") << ", spin difference: " << spin_difference
                   << ", tau contraction: " << c.tau
-                  << ", XC contraction residual: " << c.rho + c.magnetic + c.tau - 2 * energy << '\n';
+                  << ", XC contraction residual: " << c.rho + c.magnetic + c.tau - expected_xc << '\n';
         return 1;
     }
     // At fixed density, occupations and radial basis the band-energy derivative is the valence XC contraction.
@@ -159,6 +188,11 @@ test_lapw_xc_scf(bool collinear, bool occupied_core)
     ctx.comm().bcast(&core_term, 1, 0);
     auto bands = [&](double scale) {
         strength = scale;
+        if (meta) {
+            ctx.cfg().unlock();
+            ctx.cfg().parameters().xc_functionals_weight({scale, scale});
+            ctx.cfg().lock();
+        }
         Potential p(ctx);
         p.generate(gs.density(), false, true);
         Hamiltonian0<double> h(p, basis);
@@ -169,6 +203,7 @@ test_lapw_xc_scf(bool collinear, bool occupied_core)
     double plus          = bands(1 + eps);
     double slope         = (plus - bands(1 - eps)) / (2 * eps);
     double expected      = c.rho + c.magnetic + c.tau - core_term;
+    std::cout << "Band-energy derivative error: " << slope - expected << '\n';
     if (!std::isfinite(slope) || std::abs(slope - expected) > 1e-7) {
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
         return 1;
@@ -181,7 +216,8 @@ main(int argc, char** argv)
 {
     sirius::initialize(1);
     std::string mode = argc > 1 ? argv[1] : "scalar";
-    auto status      = test_lapw_xc_scf(mode == "collinear" || mode == "core", mode == "core");
+    auto status      = test_lapw_xc_scf(mode == "collinear" || mode == "core", mode == "core",
+                                        argc > 2 && std::string(argv[2]) == "meta");
     sirius::finalize();
     return status;
 }

@@ -208,9 +208,9 @@ Density::Density(Simulation_context& ctx__, bool kinetic_density__)
     if (kinetic_density__ || ctx_.meta_gga() || external_xc_registered_) {
         if ((!external_xc_registered_ && ctx_.processing_unit() != device_t::CPU) || ctx_.num_mag_dims() == 3 ||
             ctx_.so_correction() ||
-            ((ctx_.full_potential() || unit_cell_.num_paw_atoms()) && !external_xc_registered_)) {
-            RTE_THROW("kinetic density requires scalar or collinear orbitals; PAW, FP-LAPW and GPU execution "
-                      "require external XC");
+            ((ctx_.full_potential() || unit_cell_.num_paw_atoms()) && !external_xc_registered_ && !ctx_.meta_gga())) {
+            RTE_THROW("kinetic density requires scalar or collinear orbitals; PAW and FP-LAPW require "
+                      "meta-GGA or external XC, GPU execution requires external XC");
         }
         kinetic_density_ = std::make_unique<Field4D>(ctx_, lmax_t(ctx_.lmax_rho()));
         kinetic_density_->zero();
@@ -224,6 +224,9 @@ Density::Density(Simulation_context& ctx__, bool kinetic_density__)
     /* core density of the pseudopotential method */
     if (!ctx_.full_potential()) {
         rho_pseudo_core_ = std::make_unique<spf>(ctx_.spfft<double>(), ctx_.gvec_fft_sptr());
+        if (unit_cell_.num_paw_atoms() && ctx_.meta_gga()) {
+            tau_pseudo_core_ = std::make_unique<spf>(ctx_.spfft<double>(), ctx_.gvec_fft_sptr());
+        }
     }
 
     l_by_lm_ = sf::l_by_lm(ctx_.lmax_rho());
@@ -246,6 +249,10 @@ Density::update()
 {
     PROFILE("sirius::Density::update");
 
+    if (tau_pseudo_core_) {
+        generate_pseudo_core_fields();
+        return;
+    }
     if (!ctx_.full_potential()) {
         rho_pseudo_core_->zero();
         bool is_empty{true};
