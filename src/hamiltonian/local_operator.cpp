@@ -366,7 +366,7 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
 
     /* assume the location of data on the current processing unit */
     auto spfft_pu  = spfftk__.processing_unit();
-    auto spfft_mem = fft::spfft_memory_t.at(spfft_pu);
+    auto spfft_mem = fft::spfft_memory_t(spfft_pu);
 
     /* number of real-space points in the local part of FFT buffer */
     int nr = spfftk__.local_slice_size();
@@ -526,6 +526,15 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
     }
     if (tau_op) {
         // Add -1/2 div(v_tau grad(psi)), including the spin-matrix form when needed.
+        // Stage each band block once. The ordinary GPU Hamiltonian has already updated hphi.
+        for (auto s = spins__.begin(); s != spins__.end(); s++) {
+            if (phi_fft[s.get()].on_device()) {
+                phi_fft[s.get()].copy_to(memory_t::host);
+            }
+            if (hphi_fft[s.get()].on_device()) {
+                hphi_fft[s.get()].copy_to(memory_t::host);
+            }
+        }
         for (int i = 0; i < spl_num_wf.local_size(); i++) {
             if (ctx_.num_mag_dims() == 3) {
                 tau_op->add_spinor_potential(
@@ -540,6 +549,11 @@ Local_operator<T>::apply_h(fft::spfft_transform_type<T>& spfftk__, std::shared_p
                 tau_op->add_potential(vtau_vec_[s]->values().at(memory_t::host),
                                       phi_fft[s].at(memory_t::host, 0, wf::band_index(i)),
                                       hphi_fft[s].at(memory_t::host, 0, wf::band_index(i)));
+            }
+        }
+        for (auto s = spins__.begin(); s != spins__.end(); s++) {
+            if (hphi_fft[s.get()].on_device()) {
+                hphi_fft[s.get()].copy_to(memory_t::device);
             }
         }
     }
@@ -562,7 +576,7 @@ Local_operator<T>::apply_fplapw(fft::spfft_transform_type<T>& spfftk__, std::sha
     /* assume the location of data on the current processing unit */
     auto spfft_pu = spfftk__.processing_unit();
 
-    auto spfft_mem = fft::spfft_memory_t.at(spfft_pu);
+    auto spfft_mem = fft::spfft_memory_t(spfft_pu);
 
     auto s0 = wf::spin_index(0);
 
