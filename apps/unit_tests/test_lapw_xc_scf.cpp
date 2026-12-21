@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "core/json.hpp"
 #include <sirius.hpp>
 #include "dft/dft_ground_state.hpp"
 #include "dft/energy.hpp"
