@@ -211,9 +211,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
     }
     if (points) {
         points->validate(ctx__);
-        if (ctx__.use_symmetry() && (ctx__.full_potential() || ctx__.unit_cell().augment() ||
-                                     ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
-            RTE_THROW("external XC symmetry requires scalar or collinear norm-conserving plane waves");
+        if (ctx__.use_symmetry() && (ctx__.full_potential() || ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
+            RTE_THROW("external XC symmetry requires scalar or collinear plane waves");
         }
     }
     if (ctx__.full_potential()) {
@@ -252,6 +251,9 @@ validate_external_xc_context(Simulation_context const& ctx__)
                 if (type.has_ps_core_kinetic_density() && !points) {
                     RTE_THROW("external XC: nonlinear core correction requires reconstructed point quadrature");
                 }
+            }
+            if (type.is_paw() && points && ctx__.use_symmetry() && !type.augment()) {
+                RTE_THROW("PAW point symmetry requires charge augmentation");
             }
             if (type.is_paw() && (!points || !type.has_paw_core_kinetic_density())) {
                 RTE_THROW("external XC: PAW requires a point quadrature and explicitly supplied positive core tau");

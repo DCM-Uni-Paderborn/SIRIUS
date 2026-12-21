@@ -12,6 +12,7 @@
  */
 
 #include "lapw_radial_basis.hpp"
+#include "core/json.hpp"
 #include "core/la/eigensolver.hpp"
 #include "radial/radial_core_solver.hpp"
 

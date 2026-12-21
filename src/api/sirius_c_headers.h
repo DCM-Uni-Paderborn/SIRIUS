@@ -3741,7 +3741,7 @@ sirius_set_xc_point_callback:
     status are initially zero. Set status nonzero on failure after completing
     callback collectives. Never unwind across the C ABI. The caller retains
     user_data until the context is destroyed. Geometry changes invalidate the
-    supplied quadrature. Symmetry requires scalar or collinear norm-conserving
+    supplied quadrature. Symmetry requires scalar or collinear
     plane waves and a point set closed under the crystal symmetry, including both weights.
     Ultrasoft setups additionally supply independent r^2 T_ij^L tables.
     PW, PAW and ultrasoft are supported on CPU/GPU. PAW and nonlinear core corrections
