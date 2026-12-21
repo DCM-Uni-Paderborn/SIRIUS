@@ -180,8 +180,11 @@ validate_external_xc_context(Simulation_context const& ctx__)
     if (!ctx__.cb().external_xc_) {
         return;
     }
-    if (ctx__.processing_unit() != device_t::CPU) {
-        RTE_THROW("external XC requires CPU execution");
+    if (ctx__.processing_unit() == device_t::GPU &&
+        (!ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() || ctx__.unit_cell().num_paw_atoms() ||
+         ctx__.full_potential() || ctx__.num_mag_dims() == 3 || ctx__.so_correction() ||
+         ctx__.cfg().iterative_solver().type() == "exact")) {
+        RTE_THROW("GPU execution requires scalar or collinear norm-conserving point XC and iterative diagonalization");
     }
     auto const& points = ctx__.cb().external_xc_points_;
     int point_min = bool(points), point_max = point_min;
@@ -214,9 +217,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
     }
     if (points) {
         points->validate(ctx__);
-        if (ctx__.use_symmetry() && (ctx__.full_potential() || ctx__.unit_cell().augment() ||
-                                     ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
-            RTE_THROW("external XC symmetry requires scalar or collinear norm-conserving plane waves");
+        if (ctx__.use_symmetry() && (ctx__.full_potential() || ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
+            RTE_THROW("external XC symmetry requires scalar or collinear plane waves");
         }
     }
     if (ctx__.full_potential()) {
@@ -251,6 +253,9 @@ validate_external_xc_context(Simulation_context const& ctx__)
                 if (type.has_ps_core_kinetic_density() && !points) {
                     RTE_THROW("external XC: nonlinear core correction requires reconstructed point quadrature");
                 }
+            }
+            if (type.is_paw() && points && ctx__.use_symmetry() && !type.augment()) {
+                RTE_THROW("PAW point symmetry requires charge augmentation");
             }
             if (type.is_paw() && (!points || !type.has_paw_core_kinetic_density())) {
                 RTE_THROW("external XC: PAW requires a point quadrature and explicitly supplied positive core tau");
