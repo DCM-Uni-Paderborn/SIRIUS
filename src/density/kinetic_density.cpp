@@ -59,6 +59,30 @@ Density::initial_kinetic_density()
             }
         }
     }
+    if (ctx_.full_potential()) {
+        SHT sht(device_t::CPU, ctx_.lmax_rho());
+        for (auto it : unit_cell_.spl_num_atoms()) {
+            auto t = transform(sht, rho().mt()[it.i]);
+            if (ctx_.num_spins() == 1) {
+                for (size_t i = 0; i < t.size(); ++i) {
+                    t[i] = guess(t[i]);
+                }
+            } else {
+                auto m = transform(sht, mag(0).mt()[it.i]);
+                for (size_t i = 0; i < t.size(); ++i) {
+                    double up = guess(0.5 * (t[i] + m[i]));
+                    double dn = guess(0.5 * (t[i] - m[i]));
+                    t[i]      = up + dn;
+                    m[i]      = up - dn;
+                }
+                transform(sht, m, tau.vector(0).mt()[it.i]);
+            }
+            transform(sht, t, tau.scalar().mt()[it.i]);
+        }
+        for (int j = 0; j < ctx_.num_spins(); ++j) {
+            tau.component(j).mt().sync(unit_cell_.spl_num_atoms());
+        }
+    }
     tau.fft_transform(-1);
 }
 
@@ -67,9 +91,6 @@ std::vector<Smooth_periodic_function<double>>
 Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
 {
     PROFILE("sirius::Density::generate_smooth_kinetic_density");
-    if (ctx_.processing_unit() != device_t::CPU || ctx_.spfft_coarse<T>().processing_unit() != SPFFT_PU_HOST) {
-        RTE_THROW("smooth kinetic-energy density currently requires CPU orbitals and FFTs");
-    }
     if (ctx_.num_mag_dims() == 3) {
         RTE_THROW("noncollinear kinetic-energy density is not implemented");
     }
@@ -91,6 +112,9 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
             }
             wf::Wave_functions_fft<T> psi(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(ispn),
                                           wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
+            if (psi.on_device()) {
+                psi.copy_to(memory_t::host);
+            }
             std::fill(tau.begin(), tau.end(), T(0));
             for (int ib = 0; ib < psi.num_wf_local(); ib++) {
                 auto band = psi.spl_num_wf().global_index(ib);
