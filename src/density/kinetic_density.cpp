@@ -262,6 +262,9 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
             psi[ispn] =
                     wf::Wave_functions_fft<T>(kp->gkvec_fft_sptr(), kp->spinor_wave_functions(), wf::spin_index(ispn),
                                               wf::band_range(0, nbnd), wf::shuffle_to::fft_layout);
+            if (psi[ispn].on_device()) {
+                psi[ispn].copy_to(memory_t::host);
+            }
             for (int ib = 0; ib < psi[ispn].num_wf_local(); ib++) {
                 auto band = psi[ispn].spl_num_wf().global_index(ib);
                 T weight  = kp->weight() * kp->band_occupancy(band, ispn) / unit_cell_.omega();
