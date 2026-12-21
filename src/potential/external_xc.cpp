@@ -288,6 +288,9 @@ validate_external_xc_context(Simulation_context const& ctx__)
                     RTE_THROW("external XC: nonlinear core correction requires reconstructed point quadrature");
                 }
             }
+            if (type.is_paw() && points && ctx__.use_symmetry() && !type.augment()) {
+                RTE_THROW("PAW point symmetry requires charge augmentation");
+            }
             if (type.is_paw() && (!points || !type.has_paw_core_kinetic_density())) {
                 RTE_THROW("external XC: PAW requires a point quadrature and explicitly supplied positive core tau");
             }

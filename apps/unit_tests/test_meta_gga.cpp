@@ -3,11 +3,12 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
-#include <sirius.hpp>
+#include <sirius_init.hpp>
 #include <testing.hpp>
 #include "dft/dft_ground_state.hpp"
 #include "density/paw_local_fields.hpp"
 #include "hamiltonian/hamiltonian.hpp"
+#include "core/json.hpp"
 #include "potential/xc_mt_meta.hpp"
 
 using namespace sirius;

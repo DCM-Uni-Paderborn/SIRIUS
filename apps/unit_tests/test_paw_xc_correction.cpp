@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "core/json.hpp"
 #include <sirius.hpp>
 #include <testing.hpp>
 #include "density/paw_xc_correction.hpp"

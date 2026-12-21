@@ -33,7 +33,7 @@ set(unit_tests "test_init;test_nan;test_ylm;test_rlm;test_sinx_cosx;test_gvec;te
 test_fft_correctness_2;test_fft_correctness_3;test_rlm_deriv;test_spline_1;\
 test_spline_2;test_rot_ylm;test_linalg;test_wf_ortho_1;test_serialize;test_mempool;test_sim_ctx;test_roundoff;\
 test_sht_lapl;test_sht;test_spheric_function;test_splindex;test_gaunt_coeff_1;test_gaunt_coeff_2;test_gaunt_coeff_3;\
-test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_spheric_kinetic_density;test_spheric_interpolation;test_smooth_periodic_sampling;test_paw_xc_correction;test_lapw_xc_field_map;test_lapw_external_xc;test_core_kinetic_density;test_external_xc;test_radial_core_xc;test_band_occupancies")
+test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_spheric_kinetic_density;test_spheric_interpolation;test_smooth_periodic_sampling;test_paw_xc_correction;test_lapw_xc_field_map;test_lapw_external_xc;test_core_kinetic_density;test_external_xc;test_radial_core_xc;test_band_occupancies;test_lapw_xc_scf;test_lapw_point_scf;test_point_external_xc;test_point_kinetic_density")
 
 foreach(name ${unit_tests})
   add_executable(${name} "${name}.cpp")
@@ -42,6 +42,12 @@ foreach(name ${unit_tests})
   add_test(NAME ${name} COMMAND ${name})
 endforeach()
 
+set_tests_properties(test_point_kinetic_density test_point_external_xc PROPERTIES TIMEOUT 120)
+add_test(NAME test_lapw_xc_scf_collinear COMMAND test_lapw_point_scf collinear)
+set_tests_properties(test_lapw_xc_scf test_lapw_point_scf test_lapw_xc_scf_collinear PROPERTIES TIMEOUT 120
+                     ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
+set_tests_properties(test_radial_core_xc PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+set_tests_properties(test_lapw_xc_scf PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
 function(add_mpi_unit_test name target timeout)
   add_test(NAME ${name}
     COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 2 ${MPIEXEC_PREFLAGS}

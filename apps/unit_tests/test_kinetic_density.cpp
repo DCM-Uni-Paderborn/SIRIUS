@@ -6,6 +6,8 @@
  * SPDX-License-Identifier: BSD-3-Clause
  */
 
+#include "core/json.hpp"
+#include "testing_context.hpp"
 #include <chrono>
 #include <filesystem>
 #include <sirius.hpp>
