@@ -542,9 +542,6 @@ Potential::external_xc_geometry(Density const& density__) const
     if (ctx_.num_mag_dims() == 3) {
         RTE_THROW("spinor point XC does not support forces or stress");
     }
-    if (ctx_.processing_unit() == device_t::GPU) {
-        RTE_THROW("GPU external XC does not yet support forces or stress");
-    }
     int failed = ctx_.full_potential() || !ctx_.cb().external_xc_ || !ctx_.cb().external_xc_points_ ||
                  !ctx_.cb().external_xc_geometry_ || !ctx_.cb().external_xc_pullback_ ||
                  !density__.has_kinetic_density() || add_delta_rho_xc_ != 0 || add_delta_mag_xc_ != 0;

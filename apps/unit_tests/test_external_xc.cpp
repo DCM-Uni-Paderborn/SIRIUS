@@ -480,16 +480,6 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
           2e-10);
     double h = 5e-5;
     check("nonlocal XC orbital derivative", std::abs((evaluate(h) - evaluate(-h)) / (2 * h) - derivative), 6e-9);
-    if (sample) {
-        sample->energy = center;
-        if (mag) {
-            DFT_ground_state gs(ks);
-            gs.initial_state();
-            failures += !gs.find(1e-8, 1e-10, 1e-11, 120, false).at("converged").get<bool>();
-            sample->scf_energy = free_energy(ctx, ks, gs.density(), gs.potential());
-        }
-        return failures;
-    }
     if (symmetry) {
         auto mesh_energy = [&](bool reduce) {
             K_point_set mesh(ctx, {2, 1, 1}, {1, 0, 0}, reduce);
@@ -517,7 +507,7 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
                    (std::string(error.what()).find("closed under the crystal symmetry") == std::string::npos);
         }
     }
-    if (points) {
+    if (points && (!sample || device == device_t::GPU)) {
         evaluate(0);
         Force force(ctx, density, potential, ks);
         auto const& forces = force.calc_forces_total(false);
@@ -561,6 +551,16 @@ test_external_xc(bool gamma, int mag, bool points, bool nlcc, Geometry* deformat
         }
         check("collective quadrature failure", rejected ? 0 : 1, 0);
         ctx.cb().external_xc_pullback_ = pullback;
+    }
+    if (sample) {
+        sample->energy = center;
+        if (mag) {
+            DFT_ground_state gs(ks);
+            gs.initial_state();
+            failures += !gs.find(1e-8, 1e-10, 1e-11, 120, false).at("converged").get<bool>();
+            sample->scf_energy = free_energy(ctx, ks, gs.density(), gs.potential());
+        }
+        return failures;
     }
     ctx.cb().external_xc_ = [](auto const&, auto const&, auto&) { throw std::runtime_error("test callback failure"); };
     bool rejected{false};
@@ -821,7 +821,7 @@ test_augmented_geometry(bool paw, bool strain, bool symmetry, bool use_gpu)
         double value{0};
         if ((derivative || !reduce) && strain) {
             auto sigma = gs.stress().calc_stress_total();
-            if (reduce) {
+            if (reduce && device == device_t::CPU) {
                 reduced_stress = sigma;
             }
             for (int i = 0; i < 3; i++) {
@@ -839,7 +839,7 @@ test_augmented_geometry(bool paw, bool strain, bool symmetry, bool use_gpu)
             }
         }
         double energy = free_energy(ctx, ks, gs.density(), gs.potential());
-        if (symmetry && derivative) {
+        if (symmetry && derivative && device == device_t::CPU) {
             orbital_error = augmented_orbital_error(ctx, ks, gs.density(), gs.potential());
         }
         return std::array<double, 2>{energy, value};
@@ -858,12 +858,14 @@ test_augmented_geometry(bool paw, bool strain, bool symmetry, bool use_gpu)
     double fd   = (calculate(h, false)[0] - calculate(-h, false)[0]) / (2 * h);
     auto centre = calculate(0, true);
     if (use_gpu && symmetry) {
-        double gpu_energy = calculate(0, false, true, true, device_t::GPU)[0];
-        double difference = std::abs(gpu_energy - centre[0]);
+        auto gpu              = calculate(0, true, true, true, device_t::GPU);
+        double difference     = std::abs(gpu[0] - centre[0]);
+        double geometry_error = std::abs(gpu[1] - fd);
         if (mpi::Communicator::world().rank() == 0) {
-            std::cout << "CPU/GPU augmented XC energy difference: " << difference << '\n';
+            std::cout << "CPU/GPU augmented XC energy difference: " << difference << '\n'
+                      << "GPU augmented XC geometry derivative error: " << geometry_error << '\n';
         }
-        if (!(difference < 1e-8)) {
+        if (!(difference < 1e-8 && geometry_error <= 2e-6)) {
             return 1;
         }
     }
