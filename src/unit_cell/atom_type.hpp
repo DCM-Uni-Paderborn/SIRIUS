@@ -204,6 +204,9 @@ class Atom_type
      *  or angular weights. This is distinct from the AE frozen-core tau. */
     std::vector<double> ps_core_kinetic_density_;
 
+    /// UPF core fields ignored by ordinary DFT but inconsistent for external XC.
+    bool inconsistent_upf_core_{false};
+
     /// Total pseudo-charge density (used by PP-PW method to setup initial density).
     std::vector<double> ps_total_charge_density_;
 
@@ -617,6 +620,9 @@ class Atom_type
     void
     check_ps_core_kinetic_density() const
     {
+        if (inconsistent_upf_core_) {
+            RTE_THROW("external XC requires consistent UPF core_correction, PP_NLCC and PP_TAUMOD");
+        }
         auto const& rho = ps_core_charge_density_;
         if ((!rho.empty() && rho.size() != static_cast<size_t>(num_mt_points())) ||
             std::any_of(rho.begin(), rho.end(), [](double n) { return !std::isfinite(n) || n < 0; })) {

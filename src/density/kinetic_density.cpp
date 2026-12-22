@@ -161,6 +161,59 @@ Density::initial_kinetic_density()
     auto guess = [&](double n) {
         return 0.3 * std::pow(3 * pi * pi * ctx_.num_spins(), 2.0 / 3.0) * std::pow(std::max(0.0, n), 5.0 / 3.0);
     };
+    if (ctx_.num_mag_dims() == 3) {
+        auto spinor_guess = [&](double n, std::array<double, 3> const& m,
+                                std::array<std::array<double, 4>, 3> const& grad) {
+            double length = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+            double up = guess(0.5 * (n + length)), dn = guess(0.5 * (n - length));
+            std::array<double, 4> result{up + dn, 0, 0, 0};
+            std::array<double, 3> axis{};
+            for (int j = 0; j < 3; j++) {
+                axis[j]       = length ? m[j] / length : 0;
+                result[j + 1] = (up - dn) * axis[j];
+            }
+            if (add_von_weizsaecker) {
+                // For R=(n I+m.sigma)/2, use sum_x (d_x sqrt(R))^2/2.
+                // This positive matrix recovers both spin-channel guesses and includes spin-texture gradients.
+                double su = std::sqrt(std::max(0.0, 0.5 * (n + length)));
+                double sd = std::sqrt(std::max(0.0, 0.5 * (n - length)));
+                double b  = n >= length ? (su + sd > 0 ? 0.5 / (su + sd) : 0) : (length ? 0.5 * (su - sd) / length : 0);
+                for (int x = 0; x < 3; x++) {
+                    double dm = std::inner_product(axis.begin(), axis.end(), grad[x].begin() + 1, 0.0);
+                    double du = su > 0 ? 0.25 * (grad[x][0] + dm) / su : 0;
+                    double dd = sd > 0 ? 0.25 * (grad[x][0] - dm) / sd : 0;
+                    double a  = 0.5 * (du + dd);
+                    result[0] += a * a;
+                    for (int j = 0; j < 3; j++) {
+                        double v = 0.5 * (du - dd) * axis[j] + b * (grad[x][j + 1] - axis[j] * dm);
+                        result[0] += v * v;
+                        result[j + 1] += 2 * a * v;
+                    }
+                }
+            }
+            return result;
+        };
+        std::vector<Smooth_periodic_vector_function<double>> grad;
+        if (add_von_weizsaecker) {
+            for (int j = 0; j < 4; j++) {
+                grad.push_back(to_rg(gradient(component(j).rg())));
+            }
+        }
+        for (int ir = 0; ir < ctx_.spfft<double>().local_slice_size(); ir++) {
+            std::array<std::array<double, 4>, 3> g{};
+            for (size_t j = 0; j < grad.size(); j++) {
+                for (int x = 0; x < 3; x++) {
+                    g[x][j] = grad[j][x].value(ir);
+                }
+            }
+            auto value = spinor_guess(rho().rg().value(ir),
+                                      {mag(0).rg().value(ir), mag(1).rg().value(ir), mag(2).rg().value(ir)}, g);
+            for (int j = 0; j < 4; j++) {
+                tau.component(j).rg().value(ir) = value[j];
+            }
+        }
+        return;
+    }
     for (int ir = 0; ir < ctx_.spfft<double>().local_slice_size(); ir++) {
         for (int s = 0; s < ctx_.num_spins(); s++) {
             double n = rho().rg().value(ir);
@@ -343,7 +396,8 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
         RTE_THROW("kinetic density requires k-points from the same context");
     }
 
-    int components = ctx_.num_spins();
+    bool spinor    = ctx_.num_mag_dims() == 3;
+    int components = spinor ? 4 : ctx_.num_spins();
     std::vector<Smooth_periodic_function<double>> coarse, result;
     for (int j = 0; j < components; j++) {
         coarse.emplace_back(ctx_.spfft_coarse<double>(), ctx_.gvec_coarse_fft_sptr());
@@ -372,10 +426,22 @@ Density::generate_smooth_kinetic_density(K_point_set const& ks__) const
             if (psi[ispn].on_device()) {
                 psi[ispn].copy_to(memory_t::host);
             }
-            for (int ib = 0; ib < psi[ispn].num_wf_local(); ib++) {
-                auto band = psi[ispn].spl_num_wf().global_index(ib);
-                T weight  = kp->weight() * kp->band_occupancy(band, ispn) / unit_cell_.omega();
-                op.add_density(weight, psi[ispn].at(memory_t::host, 0, wf::band_index(ib)), tau[ispn].data());
+            if (!spinor) {
+                for (int ib = 0; ib < psi[ispn].num_wf_local(); ib++) {
+                    auto band = psi[ispn].spl_num_wf().global_index(ib);
+                    T weight  = kp->weight() * kp->band_occupancy(band, ispn) / unit_cell_.omega();
+                    op.add_density(weight, psi[ispn].at(memory_t::host, 0, wf::band_index(ib)), tau[ispn].data());
+                }
+            }
+        }
+        if (spinor && kp->num_occupied_bands()) {
+            for (int ib = 0; ib < psi[0].num_wf_local(); ib++) {
+                auto band = psi[0].spl_num_wf().global_index(ib);
+                T weight  = kp->weight() * kp->band_occupancy(band, 0) / unit_cell_.omega();
+                op.add_spinor_density(weight,
+                                      {psi[0].at(memory_t::host, 0, wf::band_index(ib)),
+                                       psi[1].at(memory_t::host, 0, wf::band_index(ib))},
+                                      {tau[0].data(), tau[1].data(), tau[2].data(), tau[3].data()});
             }
         }
         for (int j = 0; j < components; j++) {
