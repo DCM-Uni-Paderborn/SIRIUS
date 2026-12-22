@@ -33,7 +33,7 @@ set(unit_tests "test_init;test_nan;test_ylm;test_rlm;test_sinx_cosx;test_gvec;te
 test_fft_correctness_2;test_fft_correctness_3;test_rlm_deriv;test_spline_1;\
 test_spline_2;test_rot_ylm;test_linalg;test_wf_ortho_1;test_serialize;test_mempool;test_sim_ctx;test_roundoff;\
 test_sht_lapl;test_sht;test_spheric_function;test_splindex;test_gaunt_coeff_1;test_gaunt_coeff_2;test_gaunt_coeff_3;\
-test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_spheric_kinetic_density;test_spheric_interpolation;test_smooth_periodic_sampling;test_paw_xc_correction;test_lapw_xc_field_map;test_lapw_external_xc;test_core_kinetic_density;test_external_xc;test_radial_core_xc;test_band_occupancies;test_lapw_xc_scf;test_lapw_point_scf;test_point_external_xc;test_point_kinetic_density")
+test_gaunt_coeff_4;test_init_ctx;test_cmd_args;test_geom3d;test_any_ptr;test_kinetic_density;test_spheric_kinetic_density;test_spheric_interpolation;test_smooth_periodic_sampling;test_paw_xc_correction;test_lapw_xc_field_map;test_lapw_external_xc;test_core_kinetic_density;test_external_xc;test_spinor_xc;test_radial_core_xc;test_band_occupancies;test_lapw_xc_scf;test_lapw_point_scf;test_point_external_xc;test_point_kinetic_density")
 
 foreach(name ${unit_tests})
   add_executable(${name} "${name}.cpp")
@@ -44,7 +44,8 @@ endforeach()
 
 set_tests_properties(test_point_kinetic_density test_point_external_xc PROPERTIES TIMEOUT 120)
 add_test(NAME test_lapw_xc_scf_collinear COMMAND test_lapw_point_scf collinear)
-set_tests_properties(test_lapw_xc_scf test_lapw_point_scf test_lapw_xc_scf_collinear PROPERTIES TIMEOUT 120
+    add_test(NAME test_lapw_xc_scf_core COMMAND test_lapw_point_scf core)
+set_tests_properties(test_lapw_xc_scf test_lapw_point_scf test_lapw_xc_scf_collinear test_lapw_xc_scf_core PROPERTIES TIMEOUT 120
                      ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
 set_tests_properties(test_radial_core_xc PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
 set_tests_properties(test_lapw_xc_scf PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
@@ -76,7 +77,7 @@ add_test(NAME test_meta_gga_paw COMMAND test_meta_gga --paw)
 set_tests_properties(test_meta_gga_paw PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
 add_executable(test_lapw_meta_gga test_lapw_meta_gga.cpp)
 target_link_libraries(test_lapw_meta_gga PRIVATE sirius_cxx)
-foreach(name test_external_xc test_lapw_external_xc test_lapw_meta_gga)
+foreach(name test_external_xc test_spinor_xc test_lapw_external_xc test_lapw_meta_gga)
   target_link_libraries(${name} PRIVATE sirius_testing)
 endforeach()
 add_test(NAME test_lapw_meta_gga COMMAND test_lapw_meta_gga)
@@ -92,6 +93,7 @@ if(MPIEXEC_EXECUTABLE)
   add_mpi_unit_test(test_lapw_meta_gga_mpi test_lapw_meta_gga 120)
   add_mpi_unit_test(test_lapw_meta_gga_scf_mpi test_lapw_meta_gga 600 scf)
   add_mpi_unit_test(test_lapw_meta_gga_core_mpi test_lapw_meta_gga 600 core spin)
+  add_mpi_unit_test(test_spinor_xc_mpi test_spinor_xc 120)
   add_mpi_unit_test(test_meta_gga_mpi test_meta_gga 120)
   add_mpi_unit_test(test_meta_gga_paw_mpi test_meta_gga 120 --paw)
 endif()
@@ -157,6 +159,14 @@ if(SIRIUS_CREATE_FORTRAN_BINDINGS)
     TIMEOUT 60 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
   if(MPIEXEC_EXECUTABLE)
     add_mpi_unit_test(test_external_xc_api_mpi test_external_xc_api 60)
+  endif()
+  add_executable(test_spinor_xc_api test_spinor_xc_api.f90)
+  target_link_libraries(test_spinor_xc_api PRIVATE sirius MPI::MPI_Fortran)
+  add_test(NAME test_spinor_xc_api COMMAND test_spinor_xc_api)
+  set_tests_properties(test_spinor_xc_api PROPERTIES
+    TIMEOUT 60 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
+  if(MPIEXEC_EXECUTABLE)
+    add_mpi_unit_test(test_spinor_xc_api_mpi test_spinor_xc_api 60)
   endif()
 endif()
 
