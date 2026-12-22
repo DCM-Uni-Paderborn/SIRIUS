@@ -248,13 +248,15 @@ class Density : public Field4D
         PAW density of atoms. */
     std::unique_ptr<mixer::Mixer<Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
                                  Periodic_function<double>, density_matrix_t, PAW_density<double>, Hubbard_matrix,
-                                 Periodic_function<double>, Periodic_function<double>>>
+                                 Periodic_function<double>, Periodic_function<double>, Periodic_function<double>,
+                                 Periodic_function<double>>>
             mixer_;
 
     /// Core charge density.
     /** All-electron core charge density of the LAPW method. It is recomputed on every SCF iteration due to
         the change of effective potential. */
     std::vector<std::vector<double>> ae_core_charge_density_;
+    std::vector<std::vector<double>> ae_core_tau_;
 
     /// Last converged core energies, indexed by local atom symmetry class and atomic level.
     std::vector<std::vector<double>> core_level_energies_;
@@ -362,7 +364,8 @@ class Density : public Field4D
 
     /// Generate charge density of core states
     void
-    generate_core_charge_density(std::vector<std::vector<double>> const& vs__);
+    generate_core_charge_density(std::vector<std::vector<double>> const& vs__,
+                                 LAPW_radial_basis const* point_basis__ = nullptr);
 
     /// Generate full charge density (valence + core) and magnetization from the wave functions.
     /** This function calls generate_valence() and then in case of full-potential LAPW method adds a core density
@@ -408,7 +411,7 @@ class Density : public Field4D
 
     /// Generate unsymmetrized smooth valence kinetic-energy densities from occupied orbitals.
     /** Returns one total component for a nonmagnetic calculation, or separate
-     *  up/down components for a collinear calculation, on the fine density grid
+     *  up/down components for a collinear calculation, or total/z/x/y for spinors, on the fine density grid
      *  in both real and reciprocal space. PAW augmentation, muffin-tin terms,
      *  and core contributions are not included. Currently requires CPU orbitals
      *  and FFTs. This does not enable a tau-dependent functional in the SCF loop.
