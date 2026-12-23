@@ -120,12 +120,15 @@ validate_external_xc_context(Simulation_context const& ctx__)
     bool unsupported_gpu = ctx__.processing_unit() == device_t::GPU &&
                            (!ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() ||
                             ctx__.unit_cell().num_paw_atoms() || ctx__.cfg().iterative_solver().type() == "exact");
+    // Both scalar equations use the ordinary orbital overlap and positive gradient tau.
+    // The point derivatives are additive operators, not part of the ZORA mass.
+    auto scalar_equation = [](relativity_t rel) { return rel == relativity_t::none || rel == relativity_t::zora; };
     bool unsupported_lapw =
             ctx__.full_potential() &&
             (ctx__.processing_unit() != device_t::CPU || ctx__.spfft<double>().processing_unit() != SPFFT_PU_HOST ||
              ctx__.spfft_coarse<double>().processing_unit() != SPFFT_PU_HOST || !ctx__.cb().external_xc_points_ ||
              ctx__.use_symmetry() || ctx__.cfg().control().use_second_variation() ||
-             ctx__.cfg().iterative_solver().type() != "exact" || ctx__.valence_relativity() != relativity_t::none);
+             ctx__.cfg().iterative_solver().type() != "exact" || !scalar_equation(ctx__.valence_relativity()));
     bool spinor = ctx__.num_mag_dims() == 3;
     int invalid_spinor =
             spinor != ctx__.cb().external_xc_spinor_ ||
@@ -139,7 +142,7 @@ validate_external_xc_context(Simulation_context const& ctx__)
     for (int iat = 0; iat < ctx__.unit_cell().num_atom_types(); iat++) {
         auto const& type = ctx__.unit_cell().atom_type(iat);
         if (ctx__.full_potential()) {
-            failed |= type.num_core_electrons() != 0 && ctx__.core_relativity() != relativity_t::none;
+            failed |= type.num_core_electrons() != 0 && !scalar_equation(ctx__.core_relativity());
             continue;
         }
         failed |= type.spin_orbit_coupling() && !spinor;
@@ -165,8 +168,9 @@ validate_external_xc_context(Simulation_context const& ctx__)
     }
     if (errors[1]) {
         if (ctx__.full_potential()) {
-            RTE_THROW("FP-LAPW external XC requires a fixed point grid, nonrelativistic scalar or collinear CPU "
-                      "fp64 orbitals, disabled symmetry and an exact single-variation solve");
+            RTE_THROW("FP-LAPW external XC requires a fixed point grid, nonrelativistic or ZORA valence and occupied "
+                      "core states, scalar or collinear CPU fp64 orbitals, disabled symmetry and an exact "
+                      "single-variation solve");
         }
         RTE_THROW("external XC requires fp64 pseudopotential calculations without "
                   "other XC functionals or potential callbacks. "

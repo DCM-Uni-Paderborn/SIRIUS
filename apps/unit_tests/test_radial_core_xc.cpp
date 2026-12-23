@@ -35,11 +35,19 @@ test_radial_core_xc()
         double norm        = fourpi * Spline<double>(grid, state.rho).integrate(2);
         double slope       = (ep - em) / (2 * h);
         double contraction = std::inner_product(dt.begin(), dt.end(), state.tau.begin(), 0.0);
+        // For V=-Z/r the ZORA 1s orbital obeys R'=-k M R, k=2Z/(1+sqrt(1-(Z/c)^2)).
+        double gamma = rel == relativity_t::none ? 1 : std::sqrt(1 - std::pow(2 / speed_of_light, 2));
+        double k     = 4 / (1 + gamma);
+        // The valence initial-value solver must reproduce the same logarithmic derivative inside the MT.
+        auto mt          = grid.segment(grid.index_of(1.0) + 1);
+        auto aw          = Radial_solver(2, v, mt).solve(rel, 0, 0, state.energy);
+        double log_deriv = aw.rdudr.back() / aw.p.back();
         if (!(std::abs(norm - 1) < 2e-8 && std::abs(response.derivative.energy - slope) < 2e-8 &&
-              std::abs(contraction - slope) < 2e-8 &&
-              (rel != relativity_t::none || std::abs(state.energy + 2) < 2e-8))) {
-            std::cout << "Radial core energy, normalization and kinetic response (analytic, finite difference): "
-                      << state.energy << ' ' << norm << ' ' << response.derivative.energy << ' ' << slope << '\n';
+              std::abs(log_deriv - ((gamma - 1) / mt.last() - k)) < 2e-8 && std::abs(contraction - slope) < 2e-8 &&
+              std::abs(state.energy + 0.5 * k * k) < 2e-8)) {
+            std::cout << "Radial energy, norm, log derivative and kinetic response (analytic, finite difference): "
+                      << state.energy << ' ' << norm << ' ' << log_deriv << ' ' << response.derivative.energy << ' '
+                      << slope << '\n';
             return 1;
         }
     }
