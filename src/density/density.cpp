@@ -2109,16 +2109,19 @@ Density::get_magnetisation() const
 mdarray<double, 2>
 Density::density_matrix_aux(typename atom_index_t::global ia__) const
 {
-    auto nbf = ctx_.unit_cell().atom(ia__).type().mt_basis_size();
+    auto const& type    = ctx_.unit_cell().atom(ia__).type();
+    auto nbf            = type.mt_basis_size();
+    bool const uspp_soc = type.augment() && !type.is_paw() && type.spin_orbit_coupling() && !external_xc_registered_;
     mdarray<double, 2> dm({nbf * (nbf + 1) / 2, ctx_.num_mag_dims() + 1});
     for (int xi2 = 0; xi2 < nbf; xi2++) {
         for (int xi1 = 0; xi1 <= xi2; xi1++) {
             auto idx12 = packed_index(xi1, xi2);
             switch (ctx_.num_mag_dims()) {
                 case 3: {
-                    // Real basis products symmetrize spatial indices, but D_ud
-                    // itself is not Hermitian. Retain both transverse cross terms.
-                    auto transverse = this->density_matrix(ia__)(xi2, xi1, 2) + this->density_matrix(ia__)(xi1, xi2, 2);
+                    // Preserve the packed spin order of the conventional ultrasoft SOC operator.
+                    // Point XC needs both spatial permutations of the non-Hermitian transverse block.
+                    auto const& d   = this->density_matrix(ia__);
+                    auto transverse = uspp_soc ? 2.0 * d(xi2, xi1, 2) : d(xi2, xi1, 2) + d(xi1, xi2, 2);
                     dm(idx12, 2)    = std::real(transverse);
                     dm(idx12, 3)    = -std::imag(transverse);
                 }
