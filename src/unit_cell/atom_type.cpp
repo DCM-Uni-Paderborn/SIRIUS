@@ -304,7 +304,7 @@ Atom_type::init()
         Ec.get_lda(np, &free_atom_density_[0], &vc[0], &ec[0]);
 
         for (int i = 0; i < np; i++) {
-            free_atom_potential_spline_(i) = vh[i] - this->zn() * free_atom_radial_grid_.x_inv(i) + vc[i] + vx[i];
+            free_atom_potential_spline_(i) = vh[i] + vc[i] + vx[i];
         }
         free_atom_potential_spline_.interpolate();
     }

@@ -331,7 +331,7 @@ class Atom_type
     /// Density of a free atom.
     Spline<double> free_atom_density_spline_;
 
-    /// Reconstructed free atom potential.
+    /// Regular electronic part of the free atom potential.
     Spline<double> free_atom_potential_spline_;
 
     /// Density of a free atom as read from the input file.
@@ -883,7 +883,8 @@ class Atom_type
     inline auto
     free_atom_potential(double x) const
     {
-        return free_atom_potential_spline_.at_point(x);
+        // The LAPW and free atom grids can differ. Do not spline the nuclear pole across the first interval.
+        return free_atom_potential_spline_.at_point(x) - zn() / x;
     }
 
     inline void
