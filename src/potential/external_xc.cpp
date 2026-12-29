@@ -54,7 +54,10 @@ xc_point_set_t::operator=(xc_point_set_t const& other)
 XC_point_symmetry const&
 xc_point_set_t::symmetry(Simulation_context const& ctx__) const
 {
-    if (!symmetry_) {
+    // A changed block on one rank can invalidate the permutation on every rank.
+    int rebuild = !symmetry_ || !symmetry_->matches(ctx__, *this);
+    ctx__.comm().allreduce<int, mpi::op_t::max>(&rebuild, 1);
+    if (rebuild) {
         symmetry_ = std::make_shared<XC_point_symmetry>(ctx__, *this);
     }
     return *symmetry_;

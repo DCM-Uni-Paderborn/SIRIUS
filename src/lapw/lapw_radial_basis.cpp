@@ -810,12 +810,12 @@ lapw_radial_basis_t::solve_radial(relativity_t rel__, int dme__, angular_momentu
         // The auxiliary local equation need not reproduce the discrete XC
         // operator. Its full matrix is assembled separately in the Hamiltonian.
         bool scalar_dirac = !am__.s() && atom_type_.parameters().core_relativity() == relativity_t::dirac;
+        // Use the physical orbitals and the same r^2 spline quadrature as the LAPW overlap.
+        // Moving a factor of r through the interpolant changes the discrete projection.
         orthogonalize_radial_to_core(
                 atom_type_.radial_grid(), core->second, result, direction__ ? &core_response__->at(channel) : nullptr,
                 direction__ ? response__ : nullptr,
-                scalar_dirac ? radial_core_overlap_t::scalar_dirac
-                             : (am__.s() ? radial_core_overlap_t::radial_function : radial_core_overlap_t::stored_p),
-                am__.l());
+                scalar_dirac ? radial_core_overlap_t::scalar_dirac : radial_core_overlap_t::radial_function, am__.l());
     }
     return result;
 }

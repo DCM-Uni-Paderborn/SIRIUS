@@ -45,7 +45,10 @@ endforeach()
 set_tests_properties(test_point_kinetic_density test_point_external_xc PROPERTIES TIMEOUT 120)
 add_test(NAME test_lapw_xc_scf_collinear COMMAND test_lapw_point_scf collinear)
     add_test(NAME test_lapw_xc_scf_core COMMAND test_lapw_point_scf core)
-set_tests_properties(test_lapw_xc_scf test_lapw_point_scf test_lapw_xc_scf_collinear test_lapw_xc_scf_core PROPERTIES TIMEOUT 120
+add_test(NAME test_lapw_xc_scf_zora COMMAND test_lapw_point_scf scalar zora)
+add_test(NAME test_lapw_xc_scf_zora_core COMMAND test_lapw_point_scf core zora zora)
+set_tests_properties(test_lapw_xc_scf test_lapw_point_scf test_lapw_xc_scf_collinear test_lapw_xc_scf_core
+                     test_lapw_xc_scf_zora test_lapw_xc_scf_zora_core PROPERTIES TIMEOUT 120
                      ENVIRONMENT "OMP_NUM_THREADS=2;OPENBLAS_NUM_THREADS=1")
 set_tests_properties(test_radial_core_xc PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
 set_tests_properties(test_lapw_xc_scf PROPERTIES TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")

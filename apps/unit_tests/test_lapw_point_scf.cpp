@@ -19,20 +19,23 @@ enum class Mesh
 };
 
 int
-test_lapw_xc_scf(bool collinear, bool occupied_core, Mesh mesh, double& total_energy)
+test_lapw_xc_scf(bool collinear, bool occupied_core, std::string const& valence_rel, std::string const& core_rel,
+                 Mesh mesh, double& total_energy)
 {
-    auto config                          = R"({"parameters": {
+    auto config                                = R"({"parameters": {
         "electronic_structure_method": "full_potential_lapwlo", "use_symmetry": false,
         "pw_cutoff": 5.0, "gk_cutoff": 1.5, "num_bands": 4, "xc_functionals": [],
-        "core_relativity": "none", "valence_relativity": "none", "auto_rmt": 0,
+        "auto_rmt": 0,
         "lmax_apw": 3, "lmax_rho": 6, "lmax_pot": 6, "smearing_width": 0.01
     }, "control": {"processing_unit": "CPU", "verbosity": 0, "use_second_variation": false},
     "iterative_solver": {"type": "exact", "min_tolerance": 1e-11},
     "mixer": {"type": "linear", "beta": 0.4, "use_hartree": false}})"_json;
-    config["parameters"]["num_mag_dims"] = collinear ? 1 : 0;
-    bool reduce                          = mesh == Mesh::reduced;
-    bool single                          = mesh == Mesh::single;
-    config["parameters"]["use_symmetry"] = reduce;
+    config["parameters"]["num_mag_dims"]       = collinear ? 1 : 0;
+    config["parameters"]["valence_relativity"] = valence_rel;
+    config["parameters"]["core_relativity"]    = core_rel;
+    bool reduce                                = mesh == Mesh::reduced;
+    bool single                                = mesh == Mesh::single;
+    config["parameters"]["use_symmetry"]       = reduce;
     Simulation_context ctx(config);
     auto& cell = ctx.unit_cell();
     cell.set_lattice_vectors({{6, 0, 0}, {0, 7, 0}, {0, 0, 8}});
@@ -176,7 +179,7 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, Mesh mesh, double& total_en
         }
     }
     ctx.comm().bcast(&max_overlap, 1, 0);
-    if (max_overlap > 1e-7) {
+    if (!std::isfinite(max_overlap) || max_overlap > 1e-11) {
         std::cerr << "Li 1s core-valence overlap: " << max_overlap << '\n';
         return 1;
     }
@@ -185,14 +188,32 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, Mesh mesh, double& total_en
         strength = scale;
         Potential p(ctx);
         p.generate(gs.density(), false, true);
+        // Re-solve only the core with the perturbed point derivatives. Reprojecting
+        // the valence basis would introduce a basis response into its band slope.
+        double core_sum{0};
+        if (occupied_core && ctx.comm().rank() == 0) {
+            auto const& rb    = basis->radial_basis(atom_index_t::global(0));
+            auto [grid, veff] = type.core_radial_problem(rb.spherical_potential());
+            auto const xc     = p.get_core_xc_derivatives().at(0);
+            auto const states = rb.solve_occupied_core_states(grid, veff, xc, ctx.core_relativity());
+            // The Li test atom has one doubly occupied 1s core shell.
+            core_sum = 2 * states.at(0).at(0).energy;
+        }
+        ctx.comm().bcast(&core_sum, 1, 0);
         Hamiltonian0<double> h(p, basis);
         diagonalize<double, double>(h, ks, 1e-11, 1);
-        return ks.valence_eval_sum();
+        return std::pair{ks.valence_eval_sum(), core_sum};
     };
-    constexpr double eps = 1e-4;
-    double plus          = bands(1 + eps);
-    double slope         = (plus - bands(1 - eps)) / (2 * eps);
-    double expected      = c.rho + c.magnetic + c.tau - core_term;
+    constexpr double eps     = 1e-4;
+    auto [plus, core_plus]   = bands(1 + eps);
+    auto [minus, core_minus] = bands(1 - eps);
+    double core_slope        = (core_plus - core_minus) / (2 * eps);
+    if (!std::isfinite(core_slope) || std::abs(core_slope - core_term) > 1e-7) {
+        std::cerr << "Core eigenvalue derivative: " << core_slope << ", core XC contraction: " << core_term << '\n';
+        return 1;
+    }
+    double slope    = (plus - minus) / (2 * eps);
+    double expected = c.rho + c.magnetic + c.tau - core_term;
     if (!std::isfinite(slope) || std::abs(slope - expected) > 1e-7) {
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
         return 1;
@@ -207,7 +228,10 @@ main(int argc, char** argv)
     std::string mode   = argc > 1 ? argv[1] : "scalar";
     bool occupied_core = mode == "core";
     bool collinear     = mode == "collinear" || occupied_core;
-    auto run = [&](Mesh mesh, double& energy) { return test_lapw_xc_scf(collinear, occupied_core, mesh, energy); };
+    auto run           = [&](Mesh mesh, double& energy) {
+        return test_lapw_xc_scf(collinear, occupied_core, argc > 2 ? argv[2] : "none", argc > 3 ? argv[3] : "none",
+                                mesh, energy);
+    };
     double original{}, full{}, reduced{};
     auto status = run(Mesh::single, original);
     status += run(Mesh::full, full);
