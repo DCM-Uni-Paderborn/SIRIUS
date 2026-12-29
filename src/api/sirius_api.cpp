@@ -2151,6 +2151,12 @@ sirius_add_atom_type_radial_function(void* const* handler__, char const* atom_ty
                 auto& type = sim_ctx.unit_cell().atom_type(std::string(atom_type__));
                 std::string label(label__);
 
+                if (label == "ps_core_tau" || label == "ae_paw_core_tau" || label == "t_aug") {
+                    if (sim_ctx.initialized() || !rf__ || !num_points__ || *num_points__ <= 0) {
+                        RTE_THROW("supply kinetic-density data before initialization on a nonempty radial grid");
+                    }
+                }
+
                 if (label == "beta") { /* beta-projectors */
                     if (l__ == nullptr) {
                         RTE_THROW("orbital quantum number must be provided for beta-projector");
@@ -2203,14 +2209,8 @@ sirius_add_atom_type_radial_function(void* const* handler__, char const* atom_ty
                 } else if (label == "ae_paw_core") {
                     type.paw_ae_core_charge_density(std::vector<double>(rf__, rf__ + *num_points__));
                 } else if (label == "ae_paw_core_tau") {
-                    if (*num_points__ <= 0) {
-                        RTE_THROW("PAW core kinetic density must have a nonempty radial grid");
-                    }
                     type.paw_ae_core_kinetic_density(std::vector<double>(rf__, rf__ + *num_points__));
                 } else if (label == "ps_core_tau") {
-                    if (sim_ctx.initialized() || !rf__ || !num_points__ || *num_points__ <= 0) {
-                        RTE_THROW("supply pseudo-core kinetic density before initialization on a nonempty grid");
-                    }
                     type.ps_core_kinetic_density(std::vector<double>(rf__, rf__ + *num_points__));
                 } else if (label == "ae_rho") {
                     type.free_atom_density(std::vector<double>(rf__, rf__ + *num_points__));

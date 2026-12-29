@@ -42,6 +42,13 @@ program test_core_kinetic_density_api
     call sirius_add_atom_type_radial_function(ctx, 'He', trim(labels(j)), 0.d0*tau, nr, error_code=ierr)
     if (ierr /= 0) failures = failures + 1
   end do
+  ! An empty kinetic augmentation must not consume the valid projector channel.
+  call sirius_add_atom_type_radial_function(ctx, 'He', 'beta', tau, nr, l=0, error_code=ierr)
+  if (ierr /= 0) failures = failures + 1
+  call sirius_add_atom_type_radial_function(ctx, 'He', 't_aug', tau, 0, l=0, idxrf1=1, idxrf2=1, error_code=ierr)
+  if (ierr == 0) failures = failures + 1
+  call sirius_add_atom_type_radial_function(ctx, 'He', 't_aug', tau, nr, l=0, idxrf1=1, idxrf2=1, error_code=ierr)
+  if (ierr /= 0) failures = failures + 1
   call sirius_free_handler(ctx)
   call MPI_ALLREDUCE(failures, total, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, ierr)
   if (rank == 0) print *, 'Core kinetic-density API failures:', total

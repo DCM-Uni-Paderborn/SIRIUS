@@ -298,6 +298,11 @@ program test_external_xc_api
       deallocate(coordinates, weights, descriptor_weights, centres, blocks)
     endif
     call sirius_initialize_context(ctx)
+    ! Once the context is initialized, neither core kinetic density may be replaced.
+    call sirius_add_atom_type_radial_function(ctx, 'He', 'ps_core_tau', orbital, n, error_code=ierr)
+    if (ierr == 0) failures = failures + 1
+    call sirius_add_atom_type_radial_function(ctx, 'He', 'ae_paw_core_tau', orbital, n, error_code=ierr)
+    if (ierr == 0) failures = failures + 1
     call sirius_set_xc_response_tolerance(ctx, 1.d-6, error_code=ierr)
     if (ierr == 0) failures = failures + 1
     call sirius_set_xc_point_response_callback(ctx, C_FUNLOC(evaluate_response), C_LOC(state), error_code=ierr)

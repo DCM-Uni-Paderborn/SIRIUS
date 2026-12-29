@@ -372,7 +372,7 @@ Hamiltonian0<T>::Hamiltonian0(Potential& potential__, std::shared_ptr<LAPW_radia
     if (ctx_.full_potential() && ctx_.valence_relativity() == relativity_t::dirac) {
         int invalid = !std::is_same_v<T, double> || ctx_.cfg().control().use_second_variation() ||
                       ctx_.so_correction() || ctx_.hubbard_correction();
-        ctx_.comm().allreduce<int, mpi::op_t::max>(&invalid, 1);
+        ctx_.comm().template allreduce<int, mpi::op_t::max>(&invalid, 1);
         if (invalid) {
             RTE_THROW("Dirac LAPW matrix assembly requires fp64 full variation without a separate SOC or Hubbard "
                       "operator");
