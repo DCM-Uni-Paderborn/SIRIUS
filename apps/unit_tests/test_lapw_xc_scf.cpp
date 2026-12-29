@@ -11,8 +11,15 @@
 
 using namespace sirius;
 
+enum class Mesh
+{
+    single,
+    full,
+    reduced
+};
+
 int
-test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta)
+test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta, Mesh mesh, double& total_energy)
 {
     auto config                          = R"({"parameters": {
         "electronic_structure_method": "full_potential_lapwlo", "use_symmetry": false,
@@ -33,6 +40,9 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta)
             config["parameters"]["fixed_mag"] = 0.4;
         }
     }
+    bool reduce                          = mesh == Mesh::reduced;
+    bool single                          = mesh == Mesh::single;
+    config["parameters"]["use_symmetry"] = reduce;
     Simulation_context ctx(config);
     auto& cell = ctx.unit_cell();
     cell.set_lattice_vectors({{6, 0, 0}, {0, 7, 0}, {0, 0, 8}});
@@ -59,9 +69,13 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta)
     }
     type.add_lo_descriptor(0, 1, 0, -0.7, 0, 0);
     type.add_lo_descriptor(0, 1, 0, -0.7, 1, 0);
-    cell.add_atom(label, {0.41, 0.43, 0.46}, {0, 0, collinear ? 0.5 : 0.0});
+    // Keep the off-centre single-k-point test alongside the symmetry-closed mesh.
+    double x0 = single ? 0.41 : 0.5;
+    double y0 = single ? 0.43 : 0.5;
+    double z0 = single ? 0.46 : 0.5;
+    cell.add_atom(label, {x0, y0, z0}, {0, 0, collinear ? 0.5 : 0.0});
     auto points = std::make_shared<xc_point_set_t>(ctx);
-    std::array<double, 3> centre{6 * 0.41, 7 * 0.43, 8 * 0.46};
+    std::array<double, 3> centre{6 * x0, 7 * y0, 8 * z0};
     auto add = [&](std::array<double, 3> xyz, double weight) {
         if (ctx.comm().rank() == 0) {
             points->coordinates.push_back(xyz);
@@ -73,7 +87,8 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta)
     for (int z = 0; z < n; ++z) {
         for (int y = 0; y < n; ++y) {
             for (int x = 0; x < n; ++x) {
-                std::array<double, 3> xyz{6 * (x + 0.37) / n, 7 * (y + 0.29) / n, 8 * (z + 0.41) / n};
+                std::array<double, 3> xyz{6 * (x + (single ? 0.37 : 0.5)) / n, 7 * (y + (single ? 0.29 : 0.5)) / n,
+                                          8 * (z + (single ? 0.41 : 0.5)) / n};
                 if (std::hypot(xyz[0] - centre[0], xyz[1] - centre[1], xyz[2] - centre[2]) > type.mt_radius()) {
                     add(xyz, 336.0 / (n * n * n));
                 }
@@ -127,12 +142,17 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta)
         ctx.cb().external_xc_        = callback;
     }
     ctx.initialize();
-    K_point_set ks(ctx);
-    ks.add_kpoint({0.07, -0.03, 0.02}, 1);
-    ks.initialize();
+    auto ks = single ? K_point_set(ctx) : K_point_set(ctx, {2, 2, 1}, {1, 1, 0}, reduce);
+    if (single) {
+        ks.add_kpoint({0.07, -0.03, 0.02}, 1);
+        ks.initialize();
+    } else if (ks.num_kpoints() != (reduce ? 1 : 4)) {
+        RTE_THROW("Unexpected LAPW k-point reduction");
+    }
     DFT_ground_state gs(ks);
     gs.initial_state();
     auto const result     = gs.find(1e-9, 1e-10, 1e-11, 120, false);
+    total_energy          = gs.total_energy() + ks.entropy_sum();
     auto const& potential = gs.potential();
     auto c                = potential.lapw_xc_contractions(gs.density());
     auto energy           = potential.energy_exc(gs.density());
@@ -215,9 +235,24 @@ int
 main(int argc, char** argv)
 {
     sirius::initialize(1);
-    std::string mode = argc > 1 ? argv[1] : "scalar";
-    auto status      = test_lapw_xc_scf(mode == "collinear" || mode == "core", mode == "core",
-                                        argc > 2 && std::string(argv[2]) == "meta");
+    std::string mode   = argc > 1 ? argv[1] : "scalar";
+    bool meta          = argc > 2 && std::string(argv[2]) == "meta";
+    bool occupied_core = mode == "core";
+    bool collinear     = mode == "collinear" || occupied_core;
+    auto run           = [&](Mesh mesh, double& energy) {
+        return test_lapw_xc_scf(collinear, occupied_core, meta, mesh, energy);
+    };
+    double original{}, full{}, reduced{};
+    auto status = run(Mesh::single, original);
+    // Libxc meta-GGAs require an unreduced mesh.
+    if (!meta) {
+        status += run(Mesh::full, full);
+        status += run(Mesh::reduced, reduced);
+        if (!(std::abs(full - reduced) < 2e-8)) {
+            std::cerr << "LAPW full vs. reduced k-mesh energy difference: " << full - reduced << '\n';
+            status = 1;
+        }
+    }
     sirius::finalize();
     return status;
 }
