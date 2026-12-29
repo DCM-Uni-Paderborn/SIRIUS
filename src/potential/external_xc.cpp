@@ -211,8 +211,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
     }
     if (points) {
         points->validate(ctx__);
-        if (ctx__.use_symmetry() && (ctx__.full_potential() || ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
-            RTE_THROW("external XC symmetry requires scalar or collinear plane waves");
+        if (ctx__.use_symmetry() && (ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
+            RTE_THROW("external XC symmetry requires scalar or collinear states");
         }
     }
     if (ctx__.full_potential()) {
