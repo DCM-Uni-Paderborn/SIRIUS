@@ -115,6 +115,9 @@ Potential::Potential(Simulation_context& ctx__)
                  (unit_cell_.num_core_electrons() && ctx_.core_relativity() != relativity_t::none))) {
                 RTE_THROW("LAPW meta-GGA requires nonrelativistic states and an exact single-variation solve");
             }
+            if (unit_cell_.num_paw_atoms()) {
+                paw_meta_fields_.resize(unit_cell_.num_atom_types());
+            }
             for (int iat = 0; iat < unit_cell_.num_atom_types(); iat++) {
                 auto const& type = unit_cell_.atom_type(iat);
                 if (ctx_.full_potential()) {
@@ -131,6 +134,9 @@ Potential::Potential(Simulation_context& ctx__)
                         std::any_of(rho.begin(), rho.end(), [](double v) { return !std::isfinite(v) || v < 0; })) {
                         RTE_THROW("PAW meta-GGA requires a finite AE core density on a positive radial grid");
                     }
+                    // The Bloechl PAW energy excludes the compensation charge from both XC representations.
+                    paw_meta_fields_[iat][0] = std::make_unique<PAW_local_fields>(type, true, false);
+                    paw_meta_fields_[iat][1] = std::make_unique<PAW_local_fields>(type, false, false);
                     continue;
                 }
                 auto const& core = type.ps_core_charge_density();

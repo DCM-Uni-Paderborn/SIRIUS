@@ -12,7 +12,6 @@
  */
 
 #include "potential.hpp"
-#include "density/paw_local_fields.hpp"
 #include "xc_mt_meta.hpp"
 #include "symmetry/symmetrize_mt_function.hpp"
 
@@ -122,20 +121,23 @@ Potential::generate_PAW_effective_potential(Density const& density)
             }
         }
     }
-    if (kinetic_potential_ && !external_xc_registered_) {
-        int invalid{0};
-        std::string error;
-        try {
-            for (auto it : unit_cell_.spl_num_paw_atoms()) {
-                auto ia          = unit_cell_.paw_atom_index(it.i);
+    if (!paw_meta_fields_.empty()) {
+        // Each atom contributes E_xc[AE] - E_xc[PS] and its derivative with respect to the projector matrix.
+        std::vector<double> energies(n_paw_atoms_loc);
+        std::exception_ptr failure;
+        #pragma omp parallel for
+        for (int ialoc = 0; ialoc < n_paw_atoms_loc; ialoc++) {
+            try {
+                auto ipaw        = unit_cell_.spl_num_paw_atoms().global_index(paw_atom_index_t::local(ialoc));
+                auto ia          = unit_cell_.paw_atom_index(ipaw);
                 auto const& type = unit_cell_.atom(ia).type();
-                auto& d          = d_mtrx_paw_[it.i];
-                for (bool ae : {true, false}) {
-                    PAW_local_fields map(type, ae, false);
-                    auto fields = map.fields(density.density_matrix(ia));
-                    auto xc     = xc_mt_meta(*sht_, xc_func_, fields[0], fields[1]);
-                    double sign = ae ? 1 : -1;
-                    paw_meta_energy_ += sign * xc.energy;
+                auto& d          = d_mtrx_paw_[ipaw];
+                for (int part = 0; part < 2; part++) {
+                    auto const& map = *paw_meta_fields_[type.id()][part];
+                    auto fields     = map.fields(density.density_matrix(ia));
+                    auto xc         = xc_mt_meta(*sht_, xc_func_, fields[0], fields[1]);
+                    double sign     = part == 0 ? 1 : -1;
+                    energies[ialoc] += sign * xc.energy;
                     for (int s = 0; s < ctx_.num_spins(); s++) {
                         auto matrix = map.matrix_elements(xc.fields[0][s], xc.fields[1][s]);
                         for (int j = 0; j < type.indexb().size(); j++) {
@@ -149,14 +151,22 @@ Potential::generate_PAW_effective_potential(Density const& density)
                         }
                     }
                 }
+            } catch (...) {
+                #pragma omp critical(paw_meta_gga)
+                failure = std::current_exception();
             }
-        } catch (std::exception const& e) {
-            invalid = 1;
-            error   = e.what();
         }
+        // All ranks must finish the error check before broadcasting the matrices.
+        int invalid = bool(failure);
         comm_.allreduce<int, mpi::op_t::max>(&invalid, 1);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
         if (invalid) {
-            RTE_THROW("PAW meta-GGA failed on a context rank: " + error);
+            RTE_THROW("PAW meta-GGA failed on another context rank");
+        }
+        for (auto e : energies) {
+            paw_meta_energy_ += e;
         }
         comm_.allreduce(&paw_meta_energy_, 1);
     }

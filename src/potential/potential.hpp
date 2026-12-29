@@ -15,6 +15,7 @@
 #define __POTENTIAL_HPP__
 
 #include "density/density.hpp"
+#include "density/paw_local_fields.hpp"
 #include "function3d/lapw_xc_fields.hpp"
 #include "hubbard/hubbard.hpp"
 #include "unit_cell/basis_functions_index.hpp"
@@ -137,6 +138,9 @@ class Potential : public Field4D
     /// Hartree contribution to total energy from PAW atoms.
     double paw_hartree_total_energy_{0.0};
     double paw_meta_energy_{0};
+
+    /// AE and pseudo partial-wave maps shared by all PAW atoms of a type.
+    std::vector<std::array<std::unique_ptr<PAW_local_fields>, 2>> paw_meta_fields_;
 
     /// All-electron and pseudopotential parts of PAW potential.
     std::unique_ptr<PAW_field4D<double>> paw_potential_;

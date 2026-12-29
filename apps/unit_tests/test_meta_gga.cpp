@@ -81,6 +81,9 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::stri
         type.d_mtrx_ion(matrix<double>({0, 0}));
     }
     ctx->unit_cell().add_atom("He", {0.2, 0.3, 0.4});
+    if (paw && scf) {
+        ctx->unit_cell().add_atom("He", {0.7, 0.8, 0.9});
+    }
     ctx->initialize();
     return ctx;
 }
