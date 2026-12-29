@@ -42,8 +42,9 @@ namespace sirius {
  *  with alpha/r + beta tail. Bound states are found and accumulated in the core charge density. */
 static auto
 generate_core_charge_density(lapw_radial_basis_t const& atom_class__, relativity_t core_rel__,
-                             std::vector<double> const& vs__, std::vector<double> const& previous_energies__, std::vector<double>& rho_core__,
-                             std::vector<double>& tau_core__, std::array<std::vector<double>, 2> const* core_xc__)
+                             std::vector<double> const& vs__, std::vector<double> const& previous_energies__,
+                             std::vector<double>& rho_core__, std::vector<double>& tau_core__,
+                             std::array<std::vector<double>, 2> const* core_xc__)
 {
     auto const& atom_type__ = atom_class__.atom_type();
     std::fill(rho_core__.begin(), rho_core__.end(), 0.0);
@@ -305,7 +306,7 @@ Density::update()
         }
     } else {
         core_level_energies_.clear();
-        int nc = unit_cell_.num_atom_symmetry_classes();
+        int nc                      = unit_cell_.num_atom_symmetry_classes();
         core_kinetic_density_ready_ = false;
         ae_core_charge_density_.resize(nc);
         ae_core_kinetic_density_.resize(nc);
@@ -1300,10 +1301,6 @@ Density::generate(K_point_set const& ks__, std::shared_ptr<LAPW_radial_basis> la
         if (ctx_.full_potential()) {
             generate_mt_kinetic_density(add_core__);
         }
-        if (symmetrize__) {
-            symmetrize_field4d(*kinetic_density_);
-        }
-        kinetic_density_->fft_transform(1);
     }
 
     if (ctx_.full_potential()) {
@@ -1323,6 +1320,12 @@ Density::generate(K_point_set const& ks__, std::shared_ptr<LAPW_radial_basis> la
                 kinetic_density_->component(iv).mt().sync(ctx_.unit_cell().spl_num_atoms());
             }
         }
+    }
+    if (kinetic_density_) {
+        if (symmetrize__) {
+            symmetrize_field4d(*kinetic_density_);
+        }
+        kinetic_density_->fft_transform(1);
     }
     if (symmetrize__) {
         symmetrize_field4d(*this);
@@ -2523,9 +2526,9 @@ Density::generate_core_charge_density(std::vector<std::vector<double>> const& vs
         for (auto it : spl_idx) {
             auto const& atom_class = lapw_basis().radial_basis_for_class(it.i);
             auto const& type       = atom_class.atom_type();
-            auto result =
-                    ::sirius::generate_core_charge_density(atom_class, ctx_.core_relativity(), vs__[it.i], energies[it.li], rho[it.i],
-                                                           tau[it.i], core_xc__.empty() ? nullptr : &core_xc__[it.i]);
+            auto result    = ::sirius::generate_core_charge_density(atom_class, ctx_.core_relativity(), vs__[it.i],
+                                                                    energies[it.li], rho[it.i], tau[it.i],
+                                                                    core_xc__.empty() ? nullptr : &core_xc__[it.i]);
             leakage[it.i]  = result.core_leakage;
             eval_sum[it.i] = result.core_eval_sum;
             pout << "atom class : " << it.i << std::endl;
