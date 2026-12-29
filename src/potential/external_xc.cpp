@@ -181,10 +181,9 @@ validate_external_xc_context(Simulation_context const& ctx__)
         return;
     }
     if (ctx__.processing_unit() == device_t::GPU &&
-        (!ctx__.cb().external_xc_points_ || ctx__.unit_cell().augment() || ctx__.unit_cell().num_paw_atoms() ||
-         ctx__.full_potential() || ctx__.num_mag_dims() == 3 || ctx__.so_correction() ||
-         ctx__.cfg().iterative_solver().type() == "exact")) {
-        RTE_THROW("GPU execution requires scalar or collinear norm-conserving point XC and iterative diagonalization");
+        (!ctx__.cb().external_xc_points_ || ctx__.full_potential() || ctx__.num_mag_dims() == 3 ||
+         ctx__.so_correction() || ctx__.cfg().iterative_solver().type() == "exact")) {
+        RTE_THROW("GPU execution requires scalar or collinear point XC and iterative diagonalization");
     }
     auto const& points = ctx__.cb().external_xc_points_;
     int point_min = bool(points), point_max = point_min;
@@ -221,8 +220,8 @@ validate_external_xc_context(Simulation_context const& ctx__)
     }
     if (points) {
         points->validate(ctx__);
-        if (ctx__.use_symmetry() && (ctx__.full_potential() || ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
-            RTE_THROW("external XC symmetry requires scalar or collinear plane waves");
+        if (ctx__.use_symmetry() && (ctx__.num_mag_dims() == 3 || ctx__.so_correction())) {
+            RTE_THROW("external XC symmetry requires scalar or collinear states");
         }
     }
     if (ctx__.full_potential()) {
