@@ -234,8 +234,9 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, Mesh mesh, double& total_en
         std::cerr << "Band-energy derivative: " << slope << ", valence XC contraction: " << expected << '\n';
         return 1;
     }
-    // The analytic response requires the full k-point mesh.
-    if (reduce || (collinear && !occupied_core)) {
+    // Check a single k-point in serial and the full mesh with distributed k-points.
+    bool geometry = ctx.comm().size() == 1 ? single : mesh == Mesh::full;
+    if (!geometry || (collinear && !occupied_core)) {
         return 0;
     }
     // Restore the reference orbitals after varying the XC strength.
