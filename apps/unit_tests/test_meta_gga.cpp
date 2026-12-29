@@ -100,6 +100,30 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, bool core
 }
 
 int
+test_opposite_spin_gradients()
+{
+    // Opposite up and down gradients can have slightly different squared norms after rounding.
+    // Include exact cancellation, cancellation in the sum and a negative last bit in the sum.
+    double const up[]{0.125, 0.125, 0.125, 0.125}, dn[]{0.25, 0.25, 0.25, 0.25};
+    constexpr double a = 0.015625;
+    constexpr double h = 0x1p-48;
+    double const uu[]{0.0, a, a - h, a - h};
+    double const ud[]{0.0, -a, -a, std::nextafter(-a, -1.0)};
+    double const dd[]{0.0, a, a + h, a + h};
+    for (auto name : {"XC_GGA_C_PBE", "XC_GGA_C_PBE_SOL"}) {
+        XC_functional_base functional(name, 1.0, 2);
+        double vu[4], vd[4], vuu[4], vud[4], vdd[4], e[4];
+        functional.get_gga(4, up, dn, uu, ud, dd, vu, vd, vuu, vud, vdd, e);
+        for (auto const* v : {e, vu, vd, vuu, vud, vdd}) {
+            if (!std::isfinite(v[0]) || v[0] != v[1] || v[0] != v[2] || v[0] != v[3]) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int
 test_meta_gga(bool gamma, int mag, bool parallel_fft, bool core, bool paw)
 {
     auto ctx = meta_context(gamma, mag, parallel_fft, false, core, paw);
@@ -828,6 +852,7 @@ main(int argc, char** argv)
     bool paw   = argc > 1 && std::string(argv[1]) == "--paw";
     int result = call_test("Libxc meta-GGA capabilities", test_meta_capabilities);
     if (!paw) {
+        result += call_test("PBE correlation for opposite spin gradients", test_opposite_spin_gradients);
         result += call_test("Libxc pseudo-core data", test_meta_core_data);
         result += call_test("positive periodic pseudo-core fields", test_meta_core_grid);
     } else {

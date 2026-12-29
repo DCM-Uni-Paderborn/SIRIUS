@@ -351,6 +351,7 @@ class XC_functional_base
 
         std::vector<double> rho(2 * size);
         std::vector<double> sigma(3 * size);
+        bool const pbe_correlation = libxc_name_ == "XC_GGA_C_PBE" || libxc_name_ == "XC_GGA_C_PBE_SOL";
         /* check and rearrange density */
         /* rearrange sigma as well */
         for (int i = 0; i < size; i++) {
@@ -366,6 +367,11 @@ class XC_functional_base
             sigma[3 * i]     = sigma_uu[i];
             sigma[3 * i + 1] = sigma_ud[i];
             sigma[3 * i + 2] = sigma_dd[i];
+            // PBE correlation depends only on |grad(rho_up + rho_dn)|^2.
+            // Cancellation can round this squared norm to zero or just below, giving 0/0 in Libxc 7.1.
+            if (pbe_correlation && sigma_ud[i] < 0 && sigma_uu[i] + sigma_dd[i] <= -2 * sigma_ud[i]) {
+                sigma[3 * i] = sigma[3 * i + 1] = sigma[3 * i + 2] = 0.0;
+            }
         }
 
         std::vector<double> vrho(2 * size);
