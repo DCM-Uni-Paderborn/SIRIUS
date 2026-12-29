@@ -334,9 +334,18 @@ class Density : public Field4D
     void
     generate_pseudo_core_fields();
 
+    template <typename F>
+    void
+    for_each_core_point(F&& visit) const;
+
   public:
     /// Meta-GGA enables tau automatically. Other callers can request its storage explicitly.
     Density(Simulation_context& ctx__, bool kinetic_density__ = false);
+
+    /// Explicit motion of the frozen PAW core fields at fixed FFT indices.
+    xc_geometry_derivatives_t
+    pseudo_core_geometry(Smooth_periodic_function<double> const& vrho,
+                         Smooth_periodic_function<double> const& vtau) const;
 
     /// Update internal parameters after a change of lattice vectors or atomic coordinates.
     void

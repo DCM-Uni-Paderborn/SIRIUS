@@ -24,17 +24,19 @@ namespace sirius {
 
 namespace {
 
-/// External-XC stress for normalized PW orbitals, with sigma_mu,nu=(dE/d epsilon_mu,nu)/Omega.
-/** The host gives partial cell derivatives at fixed Cartesian atoms. Affine
+/// Tau-dependent XC stress for normalized PW orbitals, with sigma_mu,nu=(dE/d epsilon_mu,nu)/Omega.
+/** The grid derivatives are taken at fixed Cartesian atoms. Affine
  *  strain adds sum_a (dE/dR_a,mu) R_a,nu. Normalization gives
  *  -delta_mu,nu integral(v_rho rho+v_tau tau)/Omega, and the tau metric gives
  *  -sum_nk f_nk w_k integral[v_tau Re((D_mu psi)* D_nu psi)]/Omega.
  *  These terms are additional to the ordinary kinetic, Hartree and ionic stress.
  */
 r3::matrix<double>
-external_xc_stress(Simulation_context& ctx, Density const& density, Potential& potential, K_point_set const& ks)
+kinetic_xc_stress(Simulation_context& ctx, Density const& density, Potential& potential, K_point_set const& ks)
 {
-    auto geometry    = potential.external_xc_geometry(density);
+    auto geometry = ctx.cb().external_xc_ ? potential.external_xc_geometry(density)
+                                          : density.pseudo_core_geometry(potential.xc_potential().rg(),
+                                                                         potential.kinetic_potential().scalar().rg());
     auto const& cell = ctx.unit_cell();
     r3::matrix<double> result;
     for (int mu = 0; mu < 3; mu++) {
@@ -54,24 +56,64 @@ external_xc_stress(Simulation_context& ctx, Density const& density, Potential& p
     for (int j = 0; j < ctx.num_mag_dims(); j++) {
         normalization += sirius::inner(density.mag(j), potential.effective_magnetic_field(j));
     }
+    std::vector<Smooth_periodic_function<double>> q;
     if (cell.augment()) {
         auto augmentation = density.generate_rho_aug();
-        Smooth_periodic_function<double> q(ctx.spfft<double>(), ctx.gvec_fft_sptr());
         for (int j = 0; j < ctx.num_mag_dims() + 1; j++) {
+            q.emplace_back(ctx.spfft<double>(), ctx.gvec_fft_sptr());
             for (int ig = 0; ig < ctx.gvec().count(); ig++) {
-                q.f_pw_local(ig) = augmentation(ig, j);
+                q[j].f_pw_local(ig) = augmentation(ig, j);
             }
-            q.fft_transform(1);
+            q[j].fft_transform(1);
             auto const& v = j == 0 ? potential.xc_potential() : potential.effective_magnetic_field(j - 1);
-            normalization -= sirius::inner(q, v.rg());
+            normalization -= sirius::inner(q[j], v.rg());
         }
+    }
+    int ns = ctx.num_spins();
+    if (!ctx.cb().external_xc_) {
+        // Only the smooth-grid energy scales with the volume. Differentiate its
+        // gradients at fixed fractional coordinates, excluding PAW compensation.
+        normalization -= potential.energy_exc(density);
+        std::vector<Smooth_periodic_vector_function<double>> grad;
+        Smooth_periodic_function<double> n(ctx.spfft<double>(), ctx.gvec_fft_sptr());
+        int nr = ctx.spfft<double>().local_slice_size();
+        for (int s = 0; s < ns; ++s) {
+            for (int ir = 0; ir < nr; ++ir) {
+                double rho = density.rho().rg().value(ir) + density.rho_pseudo_core().value(ir);
+                double mag = ns == 2 ? density.mag(0).rg().value(ir) : 0;
+                if (!q.empty()) {
+                    rho -= q[0].value(ir);
+                    if (ns == 2) {
+                        mag -= q[1].value(ir);
+                    }
+                }
+                n.value(ir) = (rho + (1 - 2 * s) * mag) / ns;
+            }
+            n.fft_transform(-1);
+            grad.push_back(to_rg(gradient(n)));
+        }
+        r3::matrix<double> metric;
+        for (int s = 0; s < ns; ++s) {
+            for (int mu = 0; mu < 3; ++mu) {
+                for (int ir = 0; ir < nr; ++ir) {
+                    double flux = 2 * potential.vsigma(2 * s).value(ir) * grad[s][mu].value(ir);
+                    if (ns == 2) {
+                        flux += potential.vsigma(1).value(ir) * grad[1 - s][mu].value(ir);
+                    }
+                    for (int nu = 0; nu < 3; ++nu) {
+                        metric(mu, nu) -= flux * grad[s][nu].value(ir);
+                    }
+                }
+            }
+        }
+        ctx.comm_fft().allreduce(&metric(0, 0), 9);
+        result += metric * (1.0 / ctx.fft_grid().num_points());
     }
     for (int mu = 0; mu < 3; mu++) {
         result(mu, mu) -= normalization / cell.omega();
     }
 
     // Use the same coarse FFT representation as the kinetic-density operator.
-    int ns = ctx.num_spins();
     std::vector<Smooth_periodic_function<double>> vtau;
     for (int s = 0; s < ns; s++) {
         vtau.emplace_back(ctx.spfft_coarse<double>(), ctx.gvec_coarse_fft_sptr());
@@ -134,7 +176,7 @@ external_xc_stress(Simulation_context& ctx, Density const& density, Potential& p
         }
     }
     ctx.comm().allreduce(&metric(0, 0), 9);
-    if (cell.augment() && ctx.use_symmetry()) {
+    if (ctx.use_symmetry() && (cell.augment() || !ctx.cb().external_xc_)) {
         // The orbital gradient dyad was accumulated on representatives of the k-point stars.
         symmetrize_stress_tensor(cell.symmetry(), metric);
     }
@@ -220,8 +262,8 @@ Stress::calc_stress_total()
             }
         return stress_total_;
     }
-    if (ctx_.meta_gga() && !ctx_.cb().external_xc_) {
-        RTE_THROW("meta-GGA cell derivatives are not connected to stress yet");
+    if (ctx_.full_potential() && ctx_.meta_gga()) {
+        RTE_THROW("FP-LAPW meta-GGA stress requires the radial basis response");
     }
     calc_stress_kin();
     calc_stress_har();
@@ -365,8 +407,8 @@ r3::matrix<double>
 Stress::calc_stress_core()
 {
     stress_core_.zero();
-    if (ctx_.cb().external_xc_) {
-        // Frozen core motion is included in the external XC geometry adjoint.
+    if (potential_.has_kinetic_potential()) {
+        // Frozen core motion is included in the XC geometry derivative.
         return stress_core_;
     }
 
@@ -435,8 +477,8 @@ r3::matrix<double>
 Stress::calc_stress_xc()
 {
     stress_xc_.zero();
-    if (ctx_.cb().external_xc_) {
-        stress_xc_ = external_xc_stress(ctx_, density_, potential_, kset_);
+    if (potential_.has_kinetic_potential()) {
+        stress_xc_ = kinetic_xc_stress(ctx_, density_, potential_, kset_);
         return stress_xc_;
     }
 
@@ -584,7 +626,7 @@ Stress::calc_stress_us()
     }
 
     potential_.fft_transform(-1);
-    if (ctx_.cb().external_xc_) {
+    if (potential_.has_kinetic_potential()) {
         potential_.xc_potential().rg().fft_transform(-1);
     }
 
@@ -657,7 +699,7 @@ Stress::calc_stress_us()
 
                         for (int ia = 0; ia < atom_type.num_atoms(); ia++) {
                             auto v = potential_.component(ispin).rg().f_pw_local(igloc);
-                            if (ctx_.cb().external_xc_) {
+                            if (potential_.has_kinetic_potential()) {
                                 v -= ispin == 0 ? potential_.xc_potential().rg().f_pw_local(igloc)
                                                 : potential_.effective_magnetic_field(ispin - 1).rg().f_pw_local(igloc);
                             }

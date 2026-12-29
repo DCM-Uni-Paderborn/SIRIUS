@@ -219,9 +219,12 @@ Force::calc_forces_total(bool add_scf_corr)
     xc_geometry_derivatives_t geometry(ctx_.unit_cell().num_atoms());
     if (ctx_.cb().external_xc_) {
         geometry = potential_.external_xc_geometry(density_);
-    }
-    if (ctx_.meta_gga() && !ctx_.cb().external_xc_) {
-        RTE_THROW("meta-GGA geometry derivatives are not connected to forces yet");
+    } else if (ctx_.meta_gga()) {
+        if (ctx_.full_potential()) {
+            RTE_THROW("FP-LAPW meta-GGA forces require the radial basis response");
+        }
+        geometry = density_.pseudo_core_geometry(potential_.xc_potential().rg(),
+                                                 potential_.kinetic_potential().scalar().rg());
     }
     forces_total_ = mdarray<double, 2>({3, ctx_.unit_cell().num_atoms()});
 
@@ -463,7 +466,7 @@ Force::calc_forces_us()
     forces_us_ = mdarray<double, 2>({3, ctx_.unit_cell().num_atoms()});
     forces_us_.zero();
 
-    if (ctx_.cb().external_xc_) {
+    if (potential_.has_kinetic_potential()) {
         potential_.xc_potential().rg().fft_transform(-1);
     }
 
@@ -522,7 +525,7 @@ Force::calc_forces_us()
                          * the differences because we unfold complex array in the real one
                          * and need negative imagine part due to a multiplication law of complex numbers */
                         auto v = potential_.component(ispin).rg().f_pw_local(igloc);
-                        if (ctx_.cb().external_xc_) {
+                        if (potential_.has_kinetic_potential()) {
                             // Reconstructed XC excludes the Fourier Q augmentation,
                             // just as in the corresponding PAW nonlocal operator.
                             v -= ispin == 0 ? potential_.xc_potential().rg().f_pw_local(igloc)
@@ -622,8 +625,8 @@ Force::calc_forces_core()
 
     forces_core_ = mdarray<double, 2>({3, ctx_.unit_cell().num_atoms()});
     forces_core_.zero();
-    if (ctx_.cb().external_xc_) {
-        // Frozen core motion is included in the external XC geometry adjoint.
+    if (potential_.has_kinetic_potential()) {
+        // Frozen core motion is included in the XC geometry derivative.
         return forces_core_;
     }
 

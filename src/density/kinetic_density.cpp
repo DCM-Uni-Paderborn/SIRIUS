@@ -12,13 +12,12 @@
 
 namespace sirius {
 
+template <typename F>
 void
-Density::generate_pseudo_core_fields()
+Density::for_each_core_point(F&& visit) const
 {
     int invalid{0};
     std::string error;
-    rho_pseudo_core_->zero();
-    tau_pseudo_core_->zero();
     auto const& fft = ctx_.spfft<double>();
     std::array<int, 3> dims{fft.dim_x(), fft.dim_y(), fft.dim_z()};
     auto wrap = [](int i, int n) { return (i % n + n) % n; };
@@ -77,19 +76,21 @@ Density::generate_pseudo_core_fields()
                             }
                             int ir = ctx_.fft_grid().index_by_coord(wrap(x, dims[0]), wrap(y, dims[1]), iz);
                             // The tabulated origin value also defines the unresolved interval below r_min.
-                            r = std::max(r, grid.front());
-                            // Preserve tabulated endpoints exactly, including a zero at the outer boundary.
-                            auto sample = [&](gsl_spline const* spline) {
-                                if (r == grid.front()) {
-                                    return spline->y[0];
+                            auto sample = [&](gsl_spline const* spline, bool derivative) {
+                                if (r <= grid.front()) {
+                                    return derivative ? 0.0 : spline->y[0];
                                 }
-                                if (r == grid.back()) {
+                                if (derivative) {
+                                    return gsl_spline_eval_deriv(spline, r, accel.get());
+                                } else if (r == grid.back()) {
                                     return spline->y[grid.size() - 1];
                                 }
                                 return gsl_spline_eval(spline, r, accel.get());
                             };
-                            rho_pseudo_core_->value(ir) += sample(rho.get());
-                            tau_pseudo_core_->value(ir) += sample(tau.get());
+                            visit(type.atom_id(i), ir, dr, [&](bool derivative) {
+                                return std::array<double, 2>{sample(rho.get(), derivative),
+                                                             sample(tau.get(), derivative)};
+                            });
                         }
                     }
                 }
@@ -103,8 +104,54 @@ Density::generate_pseudo_core_fields()
     if (invalid) {
         RTE_THROW("PAW meta-GGA pseudo-core sampling failed on a context rank: " + error);
     }
+}
+
+void
+Density::generate_pseudo_core_fields()
+{
+    rho_pseudo_core_->zero();
+    tau_pseudo_core_->zero();
+    for_each_core_point([&](int, int ir, auto const&, auto sample) {
+        auto [rho, tau] = sample(false);
+        rho_pseudo_core_->value(ir) += rho;
+        tau_pseudo_core_->value(ir) += tau;
+    });
     rho_pseudo_core_->fft_transform(-1);
     tau_pseudo_core_->fft_transform(-1);
+}
+
+xc_geometry_derivatives_t
+Density::pseudo_core_geometry(Smooth_periodic_function<double> const& vrho,
+                              Smooth_periodic_function<double> const& vtau) const
+{
+    xc_geometry_derivatives_t result(unit_cell_.num_atoms());
+    if (!tau_pseudo_core_) {
+        return result;
+    }
+    std::vector<double> atoms(3 * unit_cell_.num_atoms());
+    double dv = unit_cell_.omega() / ctx_.fft_grid().num_points();
+    for_each_core_point([&](int ia, int ir, auto const& dr, auto sample) {
+        auto r = unit_cell_.get_cartesian_coordinates(dr);
+        if (r.length() == 0) {
+            return;
+        }
+        auto [dn, dt] = sample(true);
+        // dE/dr = dV (v_rho n'_c + v_tau tau'_c). The core is spin summed.
+        double scale = dv * (vrho.value(ir) * dn + vtau.value(ir) * dt) / r.length();
+        auto point   = dr + unit_cell_.atom(ia).position();
+        for (int mu = 0; mu < 3; ++mu) {
+            atoms[3 * ia + mu] -= scale * r[mu];
+            for (int j = 0; j < 3; ++j) {
+                result.lattice[mu + 3 * j] += scale * r[mu] * point[j];
+            }
+        }
+    });
+    ctx_.comm_fft().allreduce(result.lattice.data(), 9);
+    ctx_.comm_fft().allreduce(atoms.data(), atoms.size());
+    for (int ia = 0; ia < unit_cell_.num_atoms(); ++ia) {
+        std::copy_n(atoms.data() + 3 * ia, 3, result.atoms[ia].begin());
+    }
+    return result;
 }
 
 void
