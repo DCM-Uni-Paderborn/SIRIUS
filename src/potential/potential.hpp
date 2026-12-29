@@ -65,6 +65,14 @@ class Potential : public Field4D
     void
     xc_lapw_meta(Density const& density__);
 
+    double
+    lapw_meta_spheres(Density const& density, lapw_xc_field_adjoint_t& d, Field4D const* drho,
+                      Field4D const* dtau) const;
+
+    lapw_xc_field_adjoint_t
+    lapw_meta_response(Density const& density, Field4D const* drho, Field4D const* dtau,
+                       xc_geometry_direction_t const* direction, double* explicit_energy) const;
+
     /// LAPW quadrature or PAW grid energy excluding compensation charge.
     std::optional<double> meta_xc_energy_;
 
@@ -313,10 +321,10 @@ class Potential : public Field4D
     xc_geometry_derivatives_t
     external_xc_geometry(Density const& density__) const;
 
-    /// Directional derivative of the point-XC potentials, including a moving sampling transpose.
+    /// Directional derivative of the LAPW XC potentials and explicit quadrature energy.
     lapw_xc_field_adjoint_t
     lapw_xc_response(Density const& density, Field4D const* drho, Field4D const* dtau,
-                     xc_geometry_direction_t const* direction = nullptr) const;
+                     xc_geometry_direction_t const* direction = nullptr, double* explicit_energy = nullptr) const;
 
     /// Constructor
     Potential(Simulation_context& ctx__);

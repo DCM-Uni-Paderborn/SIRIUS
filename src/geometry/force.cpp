@@ -198,11 +198,12 @@ Force::calc_forces_total()
 mdarray<double, 2> const&
 Force::calc_forces_total(bool add_scf_corr)
 {
-    if (ctx_.full_potential() && ctx_.cb().external_xc_) {
+    if (ctx_.full_potential() && potential_.has_kinetic_potential()) {
         auto const& cell = ctx_.unit_cell();
         Hamiltonian0<double> h(potential_, potential_.create_lapw_basis());
         LAPW_response response(h, kset_);
-        auto xc = potential_.external_xc_geometry(density_);
+        auto xc = ctx_.cb().external_xc_ ? potential_.external_xc_geometry(density_)
+                                         : xc_geometry_derivatives_t(cell.num_atoms());
         calc_forces_dftd4();
         forces_total_ = mdarray<double, 2>({3, cell.num_atoms()});
         for (int ia = 0; ia < cell.num_atoms(); ++ia)
@@ -220,9 +221,6 @@ Force::calc_forces_total(bool add_scf_corr)
     if (ctx_.cb().external_xc_) {
         geometry = potential_.external_xc_geometry(density_);
     } else if (ctx_.meta_gga()) {
-        if (ctx_.full_potential()) {
-            RTE_THROW("FP-LAPW meta-GGA forces require the radial basis response");
-        }
         geometry = density_.pseudo_core_geometry(potential_.xc_potential().rg(),
                                                  potential_.kinetic_potential().scalar().rg());
     }
