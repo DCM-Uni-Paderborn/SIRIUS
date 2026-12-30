@@ -272,7 +272,7 @@ test_meta_gga(bool gamma, int mag, bool parallel_fft, bool core, bool paw)
     int index{0};
     for (int id : {XC_LDA_X, XC_MGGA_X_TPSS, XC_MGGA_C_TPSS, XC_GGA_C_PBE}) {
         xc_func_type functional;
-        if (xc_func_init(&functional, id, ns) != 0) {
+        if (xc_func_init_host(&functional, id, ns) != 0) {
             RTE_THROW("test Libxc initialization failed");
         }
 #if defined(XC_FLAGS_ENFORCE_FHC)
