@@ -312,7 +312,7 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta, Mesh mesh, doubl
     }
     // Check a single k-point in serial and the full mesh with distributed k-points.
     bool geometry = ctx.comm().size() == 1 ? single : mesh == Mesh::full;
-    if (meta || !geometry || (collinear && !occupied_core)) {
+    if (!geometry || (!meta && collinear && !occupied_core)) {
         return 0;
     }
     // Restore the reference orbitals after varying the XC strength.
@@ -334,6 +334,9 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta, Mesh mesh, doubl
                 a(i, j) += t * dir.lattice[i + 3 * j];
         cell.set_lattice_vectors(a);
         cell.atom(0).set_position(cell.get_fractional_coordinates(dot(lattice, pos) + r3::vector<double>{h, 0, 0}));
+        if (meta) {
+            return;
+        }
         auto q                = std::make_shared<xc_point_set_t>(ctx);
         q->coordinates        = reference_points;
         q->energy_weights     = reference_weights;
@@ -372,8 +375,9 @@ test_lapw_xc_scf(bool collinear, bool occupied_core, bool meta, Mesh mesh, doubl
         }
         double forward = free_energy(dir, eps);
         double fd      = (forward - free_energy(dir, -eps)) / (2 * eps);
-        if (occupied_core) {
-            std::cout << "LAPW external XC" << " direction " << j << " derivative error: " << slopes[j] - fd << '\n';
+        if (meta || occupied_core) {
+            std::cout << (meta ? "LAPW meta-GGA" : "LAPW external XC") << " direction " << j
+                      << " derivative error: " << slopes[j] - fd << '\n';
         }
         if (!std::isfinite(fd) || !std::isfinite(slopes[j]) || std::abs(fd - slopes[j]) > 2e-6) {
             std::cerr << "LAPW direction " << j << ", free-energy derivative: " << slopes[j]

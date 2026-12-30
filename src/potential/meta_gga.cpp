@@ -5,6 +5,8 @@
 
 #include "potential.hpp"
 #include "xc_mt_meta.hpp"
+#include "hamiltonian/lapw_matrix_response.hpp"
+#include "lapw/valence_map.hpp"
 
 namespace sirius {
 
@@ -221,37 +223,61 @@ Potential::xc_lapw_meta(Density const& density__)
 {
     lapw_xc_field_adjoint_t d;
     xc_rg_meta(density__, &d);
+    *meta_xc_energy_ += lapw_meta_spheres(density__, d, nullptr, nullptr);
+    lapw_xc_ = std::make_shared<lapw_xc_field_adjoint_t>(std::move(d));
+}
 
+static void
+init_sphere_derivatives(Simulation_context const& ctx, lapw_xc_field_adjoint_t& d)
+{
+    auto const& cell = ctx.unit_cell();
+    d.local.resize(cell.num_atoms());
+    d.core.resize(cell.num_atoms());
+    for (int ia = 0; ia < cell.num_atoms(); ++ia) {
+        auto const& grid = cell.atom(ia).type().radial_grid();
+        for (int part = 0; part < 2; ++part) {
+            d.core[ia][part].resize(grid.num_points());
+            for (int s = 0; s < ctx.num_spins(); ++s) {
+                d.local[ia][part].emplace_back(sf::lmmax(ctx.lmax_rho()), grid);
+                d.local[ia][part].back().zero();
+            }
+        }
+    }
+}
+
+double
+Potential::lapw_meta_spheres(Density const& density__, lapw_xc_field_adjoint_t& d, Field4D const* drho,
+                             Field4D const* dtau) const
+{
     int ns = ctx_.num_spins(), lmmax = sf::lmmax(ctx_.lmax_rho());
-    d.local.resize(unit_cell_.num_atoms());
-    d.core.resize(unit_cell_.num_atoms());
     double mt_energy{0};
     int failed{0};
     std::string error;
     try {
-        for (int ia = 0; ia < unit_cell_.num_atoms(); ia++) {
-            auto const& grid = unit_cell_.atom(ia).type().radial_grid();
-            for (int part = 0; part < 2; part++) {
-                for (int s = 0; s < ns; s++) {
-                    d.local[ia][part].emplace_back(lmmax, grid);
-                }
-                d.core[ia][part].resize(grid.num_points());
-            }
-        }
+        init_sphere_derivatives(ctx_, d);
         for (auto it : unit_cell_.spl_num_atoms()) {
             auto& fields = d.local[it.i];
-            for (int s = 0; s < ns; s++) {
-                for (size_t i = 0; i < fields[0][s].size(); i++) {
-                    fields[0][s][i] = density__.rho().mt()[it.i][i];
-                    fields[1][s][i] = density__.kinetic_density().scalar().mt()[it.i][i];
-                    if (ns == 2) {
-                        fields[0][s][i] = 0.5 * (fields[0][s][i] + (1 - 2 * s) * density__.mag(0).mt()[it.i][i]);
-                        fields[1][s][i] = 0.5 * (fields[1][s][i] +
-                                                 (1 - 2 * s) * density__.kinetic_density().vector(0).mt()[it.i][i]);
+            auto extract = [&](Field4D const& rho, Field4D const& tau, auto& fields) {
+                for (int s = 0; s < ns; ++s) {
+                    for (size_t i = 0; i < fields[0][s].size(); ++i) {
+                        auto spin = [&](auto const& f) {
+                            double v = f.scalar().mt()[it.i][i];
+                            return ns == 1 ? v : 0.5 * (v + (1 - 2 * s) * f.vector(0).mt()[it.i][i]);
+                        };
+                        fields[0][s][i] = spin(rho);
+                        fields[1][s][i] = spin(tau);
                     }
                 }
+            };
+            extract(density__, density__.kinetic_density(), fields);
+            std::array<std::vector<Flm>, 2> delta;
+            if (drho) {
+                for (auto& f : delta)
+                    for (int s = 0; s < ns; ++s)
+                        f.emplace_back(lmmax, unit_cell_.atom(it.i).type().radial_grid());
+                extract(*drho, *dtau, delta);
             }
-            auto result = xc_mt_meta(*sht_, xc_func_, fields[0], fields[1]);
+            auto result = xc_mt_meta(*sht_, xc_func_, fields[0], fields[1], drho ? &delta : nullptr);
             mt_energy += result.energy;
             fields = std::move(result.fields);
         }
@@ -277,8 +303,118 @@ Potential::xc_lapw_meta(Density const& density__)
             }
         }
     }
-    lapw_xc_ = std::make_shared<lapw_xc_field_adjoint_t>(std::move(d));
-    *meta_xc_energy_ += mt_energy;
+    return mt_energy;
+}
+
+lapw_xc_field_adjoint_t
+Potential::lapw_meta_response(Density const& density, Field4D const* drho, Field4D const* dtau,
+                              xc_geometry_direction_t const* direction, double* explicit_energy) const
+{
+    if (bool(drho) != bool(dtau) || (!drho && !direction))
+        RTE_THROW("Expected a complete field variation or a geometry direction");
+    int ns = ctx_.num_spins(), ng = ns == 1 ? 1 : 3, nr = ctx_.spfft<double>().local_slice_size();
+    auto& fft = ctx_.spfft<double>();
+    auto gv   = ctx_.gvec_fft_sptr();
+    r3::matrix<double> strain;
+    Smooth_periodic_function<double> mask(fft, gv);
+    mask.zero();
+    if (direction) {
+        strain  = lapw_strain(unit_cell_, *direction);
+        auto dm = lapw_interstitial_mask_derivative(unit_cell_, ctx_.gvec(), *direction, strain);
+        for (int i = 0; i < ctx_.gvec().count(); ++i)
+            mask.f_pw_local(i) = dm[ctx_.gvec().offset() + i];
+        mask.fft_transform(1);
+    }
+    double trace = strain(0, 0) + strain(1, 1) + strain(2, 2);
+    meta_gga_values_t base, delta;
+    std::vector<Smooth_periodic_vector_function<double>> g, dg;
+    auto sample = [&](Field4D const* rho, Field4D const* tau, auto& v, auto& gradients) {
+        v.rho.resize(nr * ns);
+        v.tau.resize(nr * ns);
+        v.sigma.resize(nr * ng);
+        Smooth_periodic_function<double> n(fft, gv);
+        for (int s = 0; s < ns; ++s) {
+            for (int i = 0; i < nr; ++i) {
+                auto spin = [&](auto f) {
+                    if (!f)
+                        return 0.;
+                    double val = f->scalar().rg().value(i);
+                    return ns == 1 ? val : 0.5 * (val + (1 - 2 * s) * f->vector(0).rg().value(i));
+                };
+                n.value(i) = v.rho[ns * i + s] = spin(rho);
+                v.tau[ns * i + s]              = spin(tau);
+            }
+            n.fft_transform(-1);
+            gradients.push_back(to_rg(gradient(n)));
+        }
+    };
+    sample(&density, &density.kinetic_density(), base, g);
+    sample(drho, dtau, delta, dg);
+    // Under strain, the Cartesian gradient transforms by the inverse transpose.
+    for (int i = 0; i < nr; ++i)
+        for (int x = 0; x < 3; ++x) {
+            for (int s = 0; s < ns; ++s)
+                for (int y = 0; y < 3; ++y)
+                    dg[s][x].value(i) -= strain(y, x) * g[s][y].value(i);
+            for (int s = 0; s < ns; ++s)
+                for (int t = s; t < ns; ++t) {
+                    base.sigma[i * ng + s + t] += g[s][x].value(i) * g[t][x].value(i);
+                    delta.sigma[i * ng + s + t] +=
+                            dg[s][x].value(i) * g[t][x].value(i) + g[s][x].value(i) * dg[t][x].value(i);
+                }
+        }
+    meta_gga_values_t v, dv;
+    ctx_.comm().collective_call([&] {
+        v  = evaluate_meta_gga(xc_func_, nr, base.rho, base.sigma, base.tau);
+        dv = meta_gga_response(xc_func_, nr, base.rho, base.sigma, base.tau, delta);
+    });
+    lapw_xc_field_adjoint_t d;
+    double energy{0};
+    for (int s = 0; s < ns; ++s) {
+        d.rho.emplace_back(fft, gv);
+        d.tau.emplace_back(fft, gv);
+        Smooth_periodic_vector_function<double> df(fft, gv);
+        for (int i = 0; i < nr; ++i) {
+            double w = ctx_.theta(i), dw = mask.value(i);
+            int k             = ns * i + s;
+            d.rho[s].value(i) = dw * v.rho[k] + w * dv.rho[k];
+            d.tau[s].value(i) = dw * v.tau[k] + w * dv.tau[k];
+            energy += (dw + w * trace) * base.rho[k] * v.exc[i];
+            auto flux = [&](auto const& a, auto const& b, int x) {
+                double f = 2 * a.sigma[i * ng + 2 * s] * b[s][x].value(i);
+                if (ns == 2)
+                    f += a.sigma[i * ng + 1] * b[1 - s][x].value(i);
+                return f;
+            };
+            // Differentiate the weighted gradient flux and its divergence.
+            for (int x = 0; x < 3; ++x) {
+                double f       = flux(v, g, x);
+                df[x].value(i) = dw * f + w * (flux(dv, g, x) + flux(v, dg, x));
+                for (int y = 0; y < 3; ++y) {
+                    df[x].value(i) -= w * strain(x, y) * flux(v, g, y);
+                    energy -= w * f * strain(y, x) * g[s][y].value(i);
+                }
+            }
+        }
+        for (int x = 0; x < 3; ++x)
+            df[x].fft_transform(-1);
+        auto div = to_rg(divergence(df));
+        for (int i = 0; i < nr; ++i)
+            d.rho[s].value(i) -= div.value(i);
+        d.rho[s].fft_transform(-1);
+        d.tau[s].fft_transform(-1);
+    }
+    if (explicit_energy) {
+        ctx_.comm_fft().allreduce(&energy, 1);
+        *explicit_energy = energy * unit_cell_.omega() / ctx_.fft_grid().num_points();
+    }
+    // The local quadrature follows its atom at fixed sphere radius.
+    if (drho) {
+        lapw_meta_spheres(density, d, drho, dtau);
+    } else {
+        init_sphere_derivatives(ctx_, d);
+    }
+    return d;
 }
 
 } // namespace sirius

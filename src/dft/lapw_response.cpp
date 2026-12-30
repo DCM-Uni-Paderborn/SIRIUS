@@ -17,7 +17,7 @@ LAPW_response::LAPW_response(Hamiltonian0<double> const& h, K_point_set& ks)
     , occupied_(spectrum_.density_matrices())
 {
     if (!h.potential().lapw_point_xc())
-        RTE_THROW("LAPW orbital response requires external point XC");
+        RTE_THROW("LAPW orbital response requires XC derivatives for density and kinetic density");
 }
 
 LAPW_response::result_t
@@ -279,7 +279,8 @@ LAPW_response::free_energy_derivative(Density const& density, xc_geometry_direct
 
     // In E_xc - <u,v_xc> the field variation cancels. Differentiate the
     // covectors and the Fourier volume normalization, and add explicit grid motion.
-    auto dxc         = p.lapw_xc_response(density, &response.rho, &response.tau, &direction);
+    double exc{0};
+    auto dxc         = p.lapw_xc_response(density, &response.rho, &response.tau, &direction, &exc);
     auto const& base = *p.lapw_point_xc();
     for (int s = 0; s < ctx.num_spins(); ++s)
         for (int i = 0; i < ctx.gvec().count(); ++i) {
@@ -287,7 +288,6 @@ LAPW_response::free_energy_derivative(Density const& density, xc_geometry_direct
             dxc.tau[s].f_pw_local(i) += trace * base.tau[s].f_pw_local(i);
         }
     auto dc = p.lapw_xc_contractions(density, &dxc);
-    double exc{0};
     for (int ia = 0; ia < uc.num_atoms(); ++ia)
         for (int k = 0; k < 3; ++k)
             exc += explicit_xc.atoms[ia][k] * direction.atoms[ia][k];

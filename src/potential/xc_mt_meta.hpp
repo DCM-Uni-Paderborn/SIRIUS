@@ -21,6 +21,11 @@ meta_gga_values_t
 evaluate_meta_gga(std::vector<XC_functional> const& functionals, int nr, std::vector<double> const& rho,
                   std::vector<double> const& sigma, std::vector<double> const& tau);
 
+/// Apply the Libxc Hessian to a direction in (rho, sigma, tau).
+meta_gga_values_t
+meta_gga_response(std::vector<XC_functional> const& functionals, int nr, std::vector<double> const& rho,
+                  std::vector<double> const& sigma, std::vector<double> const& tau, meta_gga_values_t const& delta);
+
 struct spheric_xc_derivatives_t
 {
     double energy{0};
@@ -34,7 +39,7 @@ struct spheric_xc_derivatives_t
  */
 spheric_xc_derivatives_t
 xc_mt_meta(SHT const& sht__, std::vector<XC_functional> const& functionals__, std::vector<Flm> const& rho__,
-           std::vector<Flm> const& tau__);
+           std::vector<Flm> const& tau__, std::array<std::vector<Flm>, 2> const* variation = nullptr);
 
 } // namespace sirius
 #endif

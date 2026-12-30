@@ -586,9 +586,12 @@ Potential::xc_external(Density const& density__)
 
 lapw_xc_field_adjoint_t
 Potential::lapw_xc_response(Density const& density, Field4D const* drho, Field4D const* dtau,
-                            xc_geometry_direction_t const* direction) const
+                            xc_geometry_direction_t const* direction, double* explicit_energy) const
 {
     auto const& cb = ctx_.cb();
+    if (ctx_.full_potential() && ctx_.meta_gga() && !cb.external_xc_) {
+        return lapw_meta_response(density, drho, dtau, direction, explicit_energy);
+    }
     if (!ctx_.full_potential() || !cb.external_xc_response_ || !cb.external_xc_points_ || bool(drho) != bool(dtau) ||
         (!drho && !direction) || (direction && !cb.external_xc_quadrature_direction_))
         RTE_THROW("LAPW XC response requires point fields, their Hessian and a quadrature direction for geometry "

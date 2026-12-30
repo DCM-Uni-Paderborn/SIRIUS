@@ -240,11 +240,12 @@ Stress::calc_stress_nonloc_aux()
 r3::matrix<double>
 Stress::calc_stress_total()
 {
-    if (ctx_.full_potential() && ctx_.cb().external_xc_) {
+    if (ctx_.full_potential() && potential_.has_kinetic_potential()) {
         auto const& cell = ctx_.unit_cell();
         Hamiltonian0<double> h(potential_, potential_.create_lapw_basis());
         LAPW_response response(h, kset_);
-        auto xc = potential_.external_xc_geometry(density_);
+        auto xc = ctx_.cb().external_xc_ ? potential_.external_xc_geometry(density_)
+                                         : xc_geometry_derivatives_t(cell.num_atoms());
         stress_dftd4_.zero();
         if (ctx_.cfg().parameters().dftd4_correction())
             stress_dftd4_ = potential_.dftd4_ctx().stress();
@@ -261,9 +262,6 @@ Stress::calc_stress_total()
                                         stress_dftd4_(mu, nu);
             }
         return stress_total_;
-    }
-    if (ctx_.full_potential() && ctx_.meta_gga()) {
-        RTE_THROW("FP-LAPW meta-GGA stress requires the radial basis response");
     }
     calc_stress_kin();
     calc_stress_har();
