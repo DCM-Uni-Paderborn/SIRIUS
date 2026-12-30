@@ -13,7 +13,8 @@
 using namespace sirius;
 
 auto
-meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::string solver = "exact", bool paw = false)
+meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::string solver = "exact", bool paw = false,
+             bool geometry = false)
 {
     auto conf                          = R"({"parameters": {
         "electronic_structure_method": "pseudopotential", "use_symmetry": false,
@@ -26,7 +27,7 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::stri
     conf["parameters"]["gamma_point"]  = gamma;
     conf["parameters"]["num_mag_dims"] = mag;
     conf["iterative_solver"]["type"]   = solver;
-    if (paw) {
+    if (paw || geometry) {
         conf["parameters"]["pw_cutoff"] = 6.0;
         conf["parameters"]["gk_cutoff"] = 1.9;
     }
@@ -81,7 +82,9 @@ meta_context(bool gamma, int mag, bool parallel_fft, bool scf = false, std::stri
         type.d_mtrx_ion(matrix<double>({0, 0}));
     }
     ctx->unit_cell().add_atom("He", {0.2, 0.3, 0.4});
-    if (paw && scf) {
+    if (geometry) {
+        ctx->unit_cell().add_atom("He", {0.52, 0.47, 0.61});
+    } else if (paw && scf) {
         ctx->unit_cell().add_atom("He", {0.7, 0.8, 0.9});
     }
     ctx->initialize();
@@ -341,6 +344,48 @@ test_meta_scf(int mag, bool parallel_fft, bool paw)
 }
 
 int
+test_meta_geometry(bool paw)
+{
+    auto ctx     = meta_context(false, paw ? 1 : 0, false, true, "exact", paw, true);
+    auto& cell   = ctx->unit_cell();
+    auto lattice = cell.lattice_vectors();
+    auto pos     = cell.atom(0).position();
+    double force{}, normal{}, shear{};
+    auto energy = [&](double dx, double xx, double xy) {
+        auto a = lattice;
+        a(0, 0) *= 1 + xx;
+        a(0, 1) += xy * lattice(1, 1);
+        cell.set_lattice_vectors(a);
+        cell.atom(0).set_position({pos[0] + dx / lattice(0, 0), pos[1], pos[2]});
+        ctx->update();
+        K_point_set ks(*ctx);
+        ks.add_kpoint({0.1, -0.1, 0.07}, 1);
+        ks.initialize();
+        DFT_ground_state gs(ks);
+        gs.initial_state();
+        if (!gs.find(1e-11, 1e-12, 1e-11, 200, false).at("converged").get<bool>()) {
+            RTE_THROW("Meta-GGA geometry reference did not converge");
+        }
+        if (dx == 0 && xx == 0 && xy == 0) {
+            force       = gs.forces().calc_forces_total()(0, 0);
+            auto stress = gs.stress().calc_stress_total();
+            normal      = cell.omega() * stress(0, 0);
+            shear       = cell.omega() * stress(0, 1);
+        }
+        return free_energy(*ctx, ks, gs.density(), gs.potential());
+    };
+    energy(0, 0, 0);
+    constexpr double h = 1e-4;
+    double fx          = (energy(-h, 0, 0) - energy(h, 0, 0)) / (2 * h);
+    double xx          = (energy(0, h, 0) - energy(0, -h, 0)) / (2 * h);
+    double xy          = (energy(0, 0, h) - energy(0, 0, -h)) / (2 * h);
+    std::cout << "PAW=" << paw << " force " << force << " vs " << fx << " normal " << normal << " vs " << xx
+              << " shear " << shear << " vs " << xy << " errors " << force - fx << " " << normal - xx << " "
+              << shear - xy << '\n';
+    return !(std::abs(force - fx) < 2e-6 && std::abs(normal - xx) < 2e-6 && std::abs(shear - xy) < 2e-6);
+}
+
+int
 test_meta_capabilities()
 {
     int failures{0};
@@ -419,6 +464,12 @@ int
 main(int argc, char** argv)
 {
     sirius::initialize(1);
+    if (argc > 1 && std::string(argv[1]) == "geometry") {
+        int result = call_test("PW force and stress", test_meta_geometry, false);
+        result += call_test("PAW force and stress", test_meta_geometry, true);
+        sirius::finalize();
+        return std::min(result, 1);
+    }
     bool parallel = mpi::Communicator::world().size() > 1;
     int result    = call_test("Libxc meta-GGA capabilities", test_meta_capabilities);
     result += call_test("Libxc meta-GGA orbital derivative, Gamma", test_meta_gga, true, 0, parallel, false);
