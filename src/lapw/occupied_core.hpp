@@ -108,17 +108,19 @@ struct lapw_point_core_t
             w[ir]  = y * y * y;
             dw[ir] = -6 * x * y * y / grid.last();
         }
+        // Use the LAPW overlap quadrature on the physical orbitals, also for ZORA.
+        // Spline interpolation does not commute with moving a factor of r into the integrand.
         Spline<double> p(grid);
         for (int i = 0; i < n; ++i) {
             for (int k = 0; k < nr; ++k) {
-                p(k) = c[i].value[k] * f.p[k];
+                p(k) = c[i].value[k] * f.p[k] * grid.x_inv(k);
             }
-            alpha[i] = p.interpolate().integrate(1);
+            alpha[i] = p.interpolate().integrate(2);
             for (int j = 0; j <= i; ++j) {
                 for (int k = 0; k < nr; ++k) {
-                    p(k) = c[i].value[k] * c[j].value[k] * grid[k] * w[k];
+                    p(k) = c[i].value[k] * c[j].value[k] * w[k];
                 }
-                overlap(i, j) = overlap(j, i) = p.interpolate().integrate(1);
+                overlap(i, j) = overlap(j, i) = p.interpolate().integrate(2);
             }
         }
         if (la::wrap(la::lib_t::lapack).gesv(n, 1, overlap.at(memory_t::host), n, alpha.data(), n)) {
